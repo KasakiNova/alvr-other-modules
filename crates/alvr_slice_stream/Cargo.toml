@@ -1,0 +1,18 @@
+[package]
+name = "alvr_slice_stream"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "Low-latency parallel sliced and split-eye video streaming core for ALVR"
+repository = "https://github.com/alvr-org/alvr-slice-stream"
+
+[features]
+default = []
+c-api = []
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+bincode = { version = "2", features = ["serde"] }
