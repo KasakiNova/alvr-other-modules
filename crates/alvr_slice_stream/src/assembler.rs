@@ -471,6 +471,27 @@ impl<T> SliceFrameAssembler<T> {
         events
     }
 
+    /// Number of complete frames currently ready in the sliding window (excluding `active_frame`).
+    pub fn ready_frame_count(&self) -> usize {
+        self.window.values().filter(|slot| slot.is_complete).count()
+    }
+
+    fn take_newest_complete(&mut self) -> Option<AssembledFrame<T>> {
+        let newest_complete_ts = self
+            .window
+            .iter()
+            .rev()
+            .find(|(_, slot)| slot.is_complete)
+            .map(|(&ts, _)| ts)?;
+        let slot = self.window.remove(&newest_complete_ts)?;
+        let pruned = self.prune_older_than(newest_complete_ts);
+        self.stats.stale_predecessors_pruned += pruned as u64;
+        self.last_presented_ts = Some(newest_complete_ts);
+        self.consecutive_missed_polls = 0;
+        self.stats.frames_presented += 1;
+        Some(slot.into_assembled(newest_complete_ts, self.expected_mask, false))
+    }
+
     /// Takes the next frame ready for rendering (releasing any previously pinned active frame).
     ///
     /// - Under `StrictAtomic`, returns only a complete frame (`present_mask == expected_mask`).
@@ -482,19 +503,8 @@ impl<T> SliceFrameAssembler<T> {
         let _ = self.prune_expired(now_ns);
 
         // Prefer the newest complete frame in the window to minimize display latency.
-        if let Some((&newest_complete_ts, _)) = self
-            .window
-            .iter()
-            .rev()
-            .find(|(_, slot)| slot.is_complete)
-        {
-            let slot = self.window.remove(&newest_complete_ts)?;
-            let pruned = self.prune_older_than(newest_complete_ts);
-            self.stats.stale_predecessors_pruned += pruned as u64;
-            self.last_presented_ts = Some(newest_complete_ts);
-            self.consecutive_missed_polls = 0;
-            self.stats.frames_presented += 1;
-            return Some(slot.into_assembled(newest_complete_ts, self.expected_mask, false));
+        if let Some(frame) = self.take_newest_complete() {
+            return Some(frame);
         }
 
         self.consecutive_missed_polls = self.consecutive_missed_polls.saturating_add(1);
@@ -523,6 +533,19 @@ impl<T> SliceFrameAssembler<T> {
     /// `active_frame` (protecting its handles from eviction during GPU blit), and returns a ref.
     pub fn try_pin_ready(&mut self, now_ns: u64) -> Option<&AssembledFrame<T>> {
         let frame = self.try_take_ready(now_ns)?;
+        self.active_frame = Some(frame);
+        self.active_frame.as_ref()
+    }
+
+    /// Selects the newest complete frame in the sliding window, immediately drops all older slots
+    /// (returning their handles to the decoder/reader pool), pins the selected frame as
+    /// `active_frame`, and returns a reference to it.
+    ///
+    /// Returns `None` if no complete frame is currently available (never emits a partial carryover).
+    pub fn try_pin_latest_ready(&mut self, now_ns: u64) -> Option<&AssembledFrame<T>> {
+        self.release_active_frame();
+        let _ = self.prune_expired(now_ns);
+        let frame = self.take_newest_complete()?;
         self.active_frame = Some(frame);
         self.active_frame.as_ref()
     }

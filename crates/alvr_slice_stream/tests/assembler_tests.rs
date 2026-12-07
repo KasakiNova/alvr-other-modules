@@ -441,3 +441,69 @@ fn duplicate_replacement_stale_rejection_out_of_range_and_u64_max_safety() {
     drop(max_frame);
     assert_eq!(pool.total_live(), 0);
 }
+
+#[test]
+fn ready_frame_count_and_try_pin_latest_ready_drain_backlog_and_release_handles() {
+    let mut cfg = AssemblerConfig::new(2);
+    cfg.policy = SliceAssemblyPolicy::PartialCarryover;
+    cfg.carryover_grace_frames = 0;
+    cfg.timeout_ns = 50_000_000;
+
+    let mut pool = MockPool::new(2);
+    let mut asm = SliceFrameAssembler::new(cfg).unwrap();
+    assert_eq!(asm.ready_frame_count(), 0);
+
+    // T2 completes first (before render thread wakes up).
+    let t1 = 10_000_000u64;
+    let t2 = 20_000_000u64;
+    let t3 = 30_000_000u64;
+    asm.push_slice(0, t2, t2, pool.alloc(0, t2));
+    assert_eq!(asm.ready_frame_count(), 0);
+    asm.push_slice(1, t2, t2 + 100_000, pool.alloc(1, t2));
+    assert_eq!(asm.ready_frame_count(), 1);
+
+    // Older T1 finishes out of order before T2 is consumed -> 2 complete frames in window.
+    asm.push_slice(0, t1, t2 + 200_000, pool.alloc(0, t1));
+    assert_eq!(asm.ready_frame_count(), 1);
+    asm.push_slice(1, t1, t2 + 300_000, pool.alloc(1, t1));
+    assert_eq!(asm.ready_frame_count(), 2);
+
+    // Newer incomplete T3 starts arriving; must NOT inflate ready_frame_count.
+    asm.push_slice(0, t3, t2 + 400_000, pool.alloc(0, t3));
+    assert_eq!(asm.ready_frame_count(), 2);
+    assert_eq!(asm.window_len(), 3);
+    assert_eq!(pool.total_live(), 5);
+
+    // try_pin_latest_ready selects newest complete (T2), immediately drops T1 handles,
+    // preserves incomplete future T3, and pins T2 as active_frame.
+    let pinned = asm.try_pin_latest_ready(t2 + 500_000).expect("latest ready frame");
+    assert_eq!(pinned.timestamp_ns, t2);
+    assert!(pinned.is_complete);
+    assert!(!pinned.is_carryover_partial);
+    assert_eq!(pinned.slice(0).unwrap().timestamp_ns, t2);
+    assert_eq!(pinned.slice(1).unwrap().timestamp_ns, t2);
+
+    // T1 (2 handles) must be dropped immediately; live = T2 pinned (2) + T3 partial (1) = 3.
+    assert_eq!(asm.ready_frame_count(), 0);
+    assert_eq!(asm.window_len(), 1);
+    assert_eq!(pool.total_live(), 3);
+    assert!(pool.live_for(0) <= cfg.window_slots + 1);
+    assert!(pool.live_for(1) <= cfg.window_slots + 1);
+    assert_eq!(asm.stats().stale_predecessors_pruned, 1);
+
+    // With only incomplete T3 remaining, try_pin_latest_ready releases active T2 and returns None
+    // (never emits partial carryover), leaving only T3's single slice handle live.
+    assert!(asm.try_pin_latest_ready(t2 + 600_000).is_none());
+    assert_eq!(asm.ready_frame_count(), 0);
+    assert_eq!(pool.total_live(), 1);
+
+    // Completing T3 makes it immediately selectable via try_pin_latest_ready.
+    asm.push_slice(1, t3, t2 + 700_000, pool.alloc(1, t3));
+    assert_eq!(asm.ready_frame_count(), 1);
+    let pinned_t3 = asm.try_pin_latest_ready(t2 + 800_000).expect("T3 complete");
+    assert_eq!(pinned_t3.timestamp_ns, t3);
+    assert_eq!(pool.total_live(), 2);
+
+    asm.release_active_frame();
+    assert_eq!(pool.total_live(), 0);
+}

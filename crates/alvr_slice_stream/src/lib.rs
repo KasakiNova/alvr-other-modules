@@ -5,7 +5,7 @@
 //! Standalone low-latency parallel sliced/split-eye video streaming core for ALVR.
 //!
 //! This crate is licensed under `GPL-3.0-or-later` and is designed to be mounted as an
-//! optional Git submodule (`third_party/alvr-slice-stream`) gated behind ALVR's
+//! optional Git submodule (`alvr-modules`) gated behind ALVR's
 //! `slice-stream-gpl` Cargo feature. It provides:
 //! - Deterministic multi-slice geometry planning with even chroma origins, symmetric
 //!   interior overlap bands, and codec macroblock alignment ([`layout`]).
@@ -26,6 +26,7 @@ pub mod bitrate;
 pub mod c_api;
 pub mod idr;
 pub mod layout;
+pub mod pacer;
 pub mod protocol;
 pub mod telemetry;
 pub mod uv_math;
@@ -39,6 +40,12 @@ pub use idr::{IdrReason, SliceIdrConfig, SliceIdrController, active_mask_for_cou
 pub use layout::{
     MAX_SLICES, SliceColorSpace, SliceDescriptor, SliceEyeTarget, SliceLayoutMode, SlicePlanError,
     SlicePlanRequest, SlicePlanner, SliceRect, align_up,
+};
+pub use pacer::{
+    DEFAULT_PACER_BASE_MARGIN_US, DEFAULT_PACER_DAMPING_DIVISOR, DEFAULT_PACER_DEADBAND_US,
+    DEFAULT_PACER_LATE_BACKOFF_US, DEFAULT_PACER_MAX_MARGIN_RATIO, DEFAULT_PACER_MAX_SLEW_US,
+    DEFAULT_PACER_MIN_MARGIN_US, DEFAULT_PACER_MIN_WARMUP_SAMPLES, DEFAULT_PACER_WINDOW_SIZE,
+    SliceVsyncPacer, VsyncPacerConfig, VsyncPacerDecision, VsyncPacerSample, VsyncPacerStats,
 };
 pub use protocol::{
     SLICE_CONTROL_MAGIC, SLICE_PROTOCOL_VERSION, SliceAssemblyPolicy, SliceClientCapabilities,

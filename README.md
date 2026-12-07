@@ -14,6 +14,8 @@ Instead of encoding, transmitting, and decoding an entire stereo VR frame as a s
 - **Wire Protocol (`protocol`)**: Forward-compatible JSON capability/layout negotiation (`ext_str`), per-slice video packet headers on dedicated stream IDs (`16..=23`), slice telemetry on stream ID `15`, and compact 20-byte little-endian `"SLCE"` control messages.
 - **Multi-Decoder Frame Assembler (`assembler`)**: Generic `timestamp_ns`-aligned sliding-window `SliceFrameAssembler<T>` enforcing strict anti-deadlock `AImageReader` / `AHardwareBuffer` slot bounds, out-of-order handling, duplicate replacement, timeout eviction, and `StrictAtomic` / `PartialCarryover` presentation policies.
 - **UV Remapping, Feathering & Color Defense (`uv_math` + `shaders/`)**: Pre-crop `BothEyesSbs` stereo-seam clamping before `crop-rect` mapping into padded decoder buffers, partition-of-unity smoothstep overlap feathering (`staging_slice_fragment.glsl` outputs `vec4(color * w, w)` with `GL_ONE, GL_ONE` directly into ALVR's `GL_SRGB8_ALPHA8` / `GL_RGBA8` / `GL_RGBA16F` staging pipeline to prevent double-gamma against `stream.wgsl`'s `ENABLE_SRGB_CORRECTION`), and 3-layer BT.709 color-space enforcement (mitigating `<720p` Adreno BT.601 decode shifts).
+- **VSync Pacer (`pacer`)**: Pure-Rust `SliceVsyncPacer` state machine aligning server frame submission to display VSync with low-jitter wakeup margins and dynamic frame-time budgeting.
+- **Server C++ Multi-Encoder Pool (`cpp/include/slice_encoder_pool.hpp`, `cpp/server/`)**: Win32 D3D11 (NVENC/AMF/VPL/SW) and Linux Vulkan/VAAPI parallel multi-slice encoder pool with zero-double-copy direct slice input textures and asynchronous per-slice NAL delivery.
 - **Causal Latency Telemetry (`telemetry`)**: Eight-stage per-frame timestamping, per-timestamp server encode aggregation, `excess_rx_spread_us` tail-slice congestion detection with configurable `urgent_bitrate_update` fast-backoff cooldown (`250 ms` default), and CSV/event formatting for reproducible A/B benchmarking.
 
 ## License & Upstream Attribution
@@ -71,6 +73,7 @@ bash scripts/verify_compliance.sh
     - `protocol`: `SliceClientCapabilities`, `SliceStreamConfig`, `SliceVideoPacketHeader`, `SliceControlMessage`, `VIDEO_SLICE_TELEMETRY_STREAM_ID` (`15`), `VIDEO_SLICE_STREAM_ID_BASE` (`16`)
     - `assembler`: `SliceFrameAssembler<T>`, `AssemblerConfig`, `AssembledFrame<T>`, `PushOutcome`
     - `uv_math`: `compute_slice_uv_params`, `evaluate_feather_weight`, `composite_weighted_slices`, `bt601_to_bt709_matrix`, `StagingFboFormat`
+    - `pacer`: `SliceVsyncPacer`, `PacerConfig`, `PacerDecision`
     - `telemetry`: `SliceClientFrameMetrics`, `ServerFrameEncodeAccumulator`, `SliceFrameTelemetry`, `SliceTelemetryJoiner`, `SliceCongestionDetector`, `TelemetryConfig`
     - `c_api` (behind `feature = "c-api"`): C11 FFI implementations matching `cpp/include/alvr_slice_stream_capi.h`
 - **C11 ABI header**: `cpp/include/alvr_slice_stream_capi.h` — fixed-layout C structs (`AlvrSliceRectC`, `AlvrSliceDescriptorC`, `AlvrSliceConfigC`, `AlvrSlicePlanRequestC`, `AlvrSliceBitrateUpdateC`), Rust C-ABI exports (`alvr_slice_plan_layout`, `alvr_slice_distribute_bitrate`, `alvr_slice_active_mask`), and ALVR server FFI seam declarations (`RequestSliceIDR`, `SetSliceVideoConfigNals`, `VideoSendSlice`).
@@ -78,10 +81,10 @@ bash scripts/verify_compliance.sh
 
 ## ALVR Submodule Integration
 
-Mount `alvr-slice-stream` as an optional Git submodule outside ALVR's default workspace members:
+Mount this repository (`alvr-modules`, hosting `alvr_slice_stream`, its `cpp/server/` multi-encoder pool, and its `shaders/`) as an optional Git submodule outside ALVR's default workspace members:
 
 ```bash
-git submodule update --init third_party/alvr-slice-stream
+git submodule update --init alvr-modules
 ```
 
 Integration is strictly opt-in behind the Cargo feature `slice-stream-gpl` and the dedicated `xtask` build flag `--slice-stream-gpl` (kept separate from ALVR's existing Windows FFmpeg `--gpl` flag):
