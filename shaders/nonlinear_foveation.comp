@@ -1,0 +1,153 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Adapted from WiVRn:
+//   server/compositor/foveation.cpp
+//   Copyright (C) 2024 galister <galister@librevr.org>
+//   Copyright (C) 2025 Patrick Nicolas <patricknicolas@laposte.net>
+//   server/compositor/shaders/foveation.comp
+//   Copyright (C) 2026 Patrick Nicolas <patricknicolas@laposte.net>
+//
+// Nonlinear foveation ported into this compute path: curvature a is packed into
+// rotation[3].xy (left eye) and .zw (right eye); mat3(rotation) is the warp and
+// only uses columns 0..2. centerShiftLeft/Right are c in the same mirrored
+// per-eye convention as ffr.comp. lambdaX/lambdaY are the actual encoded/source
+// size ratios per axis.
+
+#version 450
+
+layout (local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+layout (binding = 0) uniform sampler2D in_img;
+layout (binding = 1, rgba8) uniform writeonly image2D out_img;
+
+layout (constant_id = 0) const float lambdaX = 1.;
+layout (constant_id = 1) const float lambdaY = 1.;
+
+layout (push_constant) uniform PushConstants {
+    mat4 rotation;
+    vec4 leftTans;
+    vec4 rightTans;
+    uint enabled;
+    layout (offset = 112) vec2 centerShiftLeft;
+    layout (offset = 120) vec2 centerShiftRight;
+} pc;
+
+// eyeUV must be in true left-to-right orientation (not the mirrored space
+// TextureToEyeUV produces for the right eye).
+vec2 WarpEyeUV(vec2 eyeUV, bool isRightEye)
+{
+    vec4 tans = isRightEye ? pc.rightTans : pc.leftTans;
+    vec3 ray = vec3(mix(tans.x, tans.y, eyeUV.x), mix(tans.z, tans.w, eyeUV.y), -1.);
+    vec3 src = mat3(pc.rotation) * ray;
+    vec2 ndc = src.xy / -src.z;
+    return vec2((ndc.x - tans.x) / (tans.y - tans.x), (ndc.y - tans.z) / (tans.w - tans.z));
+}
+
+vec2 TextureToEyeUV(vec2 textureUV, bool isRightEye)
+{
+    // flip distortion horizontally for right eye
+    // left: x * 2; right: (1 - x) * 2
+    return vec2((textureUV.x + float(isRightEye) * (1. - 2. * textureUV.x)) * 2., textureUV.y);
+}
+
+vec2 EyeToTextureUV(vec2 eyeUV, bool isRightEye)
+{
+    // left: x / 2; right: 1 - x / 2
+    return vec2(eyeUV.x * .5 + float(isRightEye) * (1. - eyeUV.x), eyeUV.y);
+}
+
+// Defoveates one axis: lambda/a * tan(a*(2u-1)+b) + c with
+// b = atan(a*(1-c)/lambda) - a. a == 0 is the identity mapping. The local
+// source footprint per encoded pixel is sec^2 = 1 + tan^2, capped at 8 so the
+// 4x4 tap grid stays close to contiguous.
+float DefoveateAxis(float u, float a, float c, float lambda, out float footprint)
+{
+    if (abs(a) < 1e-6) {
+        footprint = 1.;
+        return u;
+    }
+
+    float b = atan(a * (1. - c) / lambda) - a;
+    float t = tan(a * (2. * u - 1.) + b);
+    float source = lambda / a * t + c;
+    footprint = min(1. + t * t, 8.);
+    return clamp((source + 1.) * .5, 0., 1.);
+}
+
+vec4 SampleEyeUV(vec2 eyeUV, bool isRightEye, vec2 eyeTexel)
+{
+    // Half a source texel inside this eye's half of the SBS texture: bilinear
+    // taps never cross the stereo seam and eRepeat cannot wrap at the edge.
+    eyeUV = clamp(eyeUV, .5 * eyeTexel, 1. - .5 * eyeTexel);
+    return texture(in_img, EyeToTextureUV(eyeUV, isRightEye));
+}
+
+// Box filter over the local source footprint: 1 tap at the fovea, 2x2 in the
+// transition band, 4x4 at most in the periphery (16 samples).
+vec4 SampleFootprint(vec2 eyeUV, vec2 footprint, bool isRightEye, vec2 eyeTexel)
+{
+    vec2 spread = footprint * eyeTexel;
+    int taps = max(footprint.x, footprint.y) > 3.5 ? 4 : (max(footprint.x, footprint.y) > 1.5 ? 2 : 1);
+
+    if (taps == 1) {
+        return SampleEyeUV(eyeUV, isRightEye, eyeTexel);
+    }
+
+    vec4 sum = vec4(0);
+    if (taps == 2) {
+        for (int j = 0; j < 2; ++j) {
+            for (int i = 0; i < 2; ++i) {
+                vec2 offset = (vec2(i, j) + .5) * .5 - .5;
+                sum += SampleEyeUV(eyeUV + offset * spread, isRightEye, eyeTexel);
+            }
+        }
+        return sum * .25;
+    }
+
+    for (int j = 0; j < 4; ++j) {
+        for (int i = 0; i < 4; ++i) {
+            vec2 offset = (vec2(i, j) + .5) * .25 - .5;
+            sum += SampleEyeUV(eyeUV + offset * spread, isRightEye, eyeTexel);
+        }
+    }
+    return sum * .0625;
+}
+
+void main()
+{
+    ivec2 pos = ivec2(gl_GlobalInvocationID.xy);
+    // Dispatch may overrun by up to 7 pixels per axis.
+    ivec2 outSize = imageSize(out_img);
+    if (pos.x >= outSize.x || pos.y >= outSize.y) {
+        return;
+    }
+
+    vec2 uv = (vec2(pos) + .5) / vec2(outSize);
+    bool isRightEye = uv.x > 0.5;
+    // The encoded image extent is used as a whole, so no view-ratio divisor.
+    vec2 u = TextureToEyeUV(uv, isRightEye);
+    vec2 a = isRightEye ? pc.rotation[3].zw : pc.rotation[3].xy;
+    vec2 c = isRightEye ? pc.centerShiftRight : pc.centerShiftLeft;
+
+    vec2 sourceUV;
+    float footprintX, footprintY;
+    sourceUV.x = DefoveateAxis(u.x, a.x, c.x, lambdaX, footprintX);
+    sourceUV.y = DefoveateAxis(u.y, a.y, c.y, lambdaY, footprintY);
+    vec2 footprint = vec2(footprintX, footprintY);
+
+    if (pc.enabled != 0) {
+        // sourceUV is in mirrored per-eye space; the warp needs true
+        // orientation, so unmirror, warp, remirror.
+        vec2 warpUV = sourceUV;
+        if (isRightEye) {
+            warpUV.x = 1. - warpUV.x;
+        }
+        warpUV = WarpEyeUV(warpUV, isRightEye);
+        if (isRightEye) {
+            warpUV.x = 1. - warpUV.x;
+        }
+        sourceUV = warpUV;
+    }
+
+    vec2 fullSize = vec2(textureSize(in_img, 0));
+    vec2 eyeTexel = vec2(2. / fullSize.x, 1. / fullSize.y);
+    imageStore(out_img, pos, SampleFootprint(sourceUV, footprint, isRightEye, eyeTexel));
+}

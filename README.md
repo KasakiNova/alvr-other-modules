@@ -17,6 +17,7 @@ Instead of encoding, transmitting, and decoding an entire stereo VR frame as a s
 - **VSync Pacer (`pacer`)**: Pure-Rust `SliceVsyncPacer` state machine aligning server frame submission to display VSync with low-jitter wakeup margins and dynamic frame-time budgeting.
 - **Server C++ Multi-Encoder Pool (`cpp/include/slice_encoder_pool.hpp`, `cpp/server/`)**: Win32 D3D11 (NVENC/AMF/VPL/SW) and Linux Vulkan/VAAPI parallel multi-slice encoder pool with zero-double-copy direct slice input textures and asynchronous per-slice NAL delivery.
 - **Causal Latency Telemetry (`telemetry`)**: Eight-stage per-frame timestamping, per-timestamp server encode aggregation, `excess_rx_spread_us` tail-slice congestion detection with configurable `urgent_bitrate_update` fast-backoff cooldown (`250 ms` default), and CSV/event formatting for reproducible A/B benchmarking.
+- **Experimental nonlinear foveated encoding**: Applies the per-axis tangent sampling curve with peripheral filtering before video encoding. The client inverts that mapping using the center transmitted with each frame.
 
 ## License & Upstream Attribution
 
@@ -32,6 +33,7 @@ Every file adapted or ported from WiVRn preserves the original author copyright 
   - Macroblock alignment, hardware extent clamping, and weighted bitrate splitting (`crates/alvr_slice_stream/src/layout.rs`, `crates/alvr_slice_stream/src/bitrate.rs` — adapted from `server/encoder/encoder_settings.cpp`, Copyright (C) 2022 Guillaume Meunier, Patrick Nicolas).
   - Per-stream IDR recovery state machine and cooldown/non-ref handling (`crates/alvr_slice_stream/src/idr.rs` — adapted from `server/encoder/idr_handler.cpp`, Copyright (C) 2025 Patrick Nicolas).
   - Multi-decoder rolling-buffer common-frame synchronization pattern (`crates/alvr_slice_stream/src/assembler.rs` — adapted from `client/scenes/stream.cpp`, Copyright (C) 2022 Guillaume Meunier, Patrick Nicolas).
+  - Nonlinear foveation curve and peripheral sampling filter (`crates/alvr_slice_stream/src/foveation.rs`, `shaders/nonlinear_foveation.*`), adapted from `server/compositor/foveation.cpp` and `server/compositor/shaders/foveation.comp`.
 - **Original `alvr-slice-stream` components (GPL-3.0-or-later)**:
   - Generalized N-slice strip/tile layout planning with symmetric interior overlap bands (`layout.rs`).
   - ALVR-compatible `ext_str` capability/layout negotiation, per-slice stream IDs `15`/`16..=23`, and `"SLCE"` `slice_mask` partial IDR protocol (`protocol.rs`).
@@ -60,6 +62,14 @@ cargo clippy --all-targets --all-features -- -D warnings
 pwsh -File scripts/verify_compliance.ps1
 bash scripts/verify_compliance.sh
 ```
+
+Regenerate the nonlinear encoder shaders from the module root with the Windows SDK's `fxc` and Khronos `glslangValidator`:
+
+```sh
+fxc /nologo /T ps_5_0 /E main /O3 /Fo shaders/nonlinear_foveation.cso shaders/nonlinear_foveation.hlsl
+glslangValidator -V --target-env vulkan1.0 -Os --spirv-val -o shaders/nonlinear_foveation.spv shaders/nonlinear_foveation.comp
+```
+
 
 ### Exported Interfaces
 

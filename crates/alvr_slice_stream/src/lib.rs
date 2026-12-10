@@ -24,6 +24,7 @@ pub mod assembler;
 pub mod bitrate;
 #[cfg(feature = "c-api")]
 pub mod c_api;
+pub mod foveation;
 pub mod idr;
 pub mod layout;
 pub mod pacer;
