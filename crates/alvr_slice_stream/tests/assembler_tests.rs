@@ -392,7 +392,10 @@ fn duplicate_replacement_stale_rejection_out_of_range_and_u64_max_safety() {
 
     // Out-of-range slice ID dropped immediately.
     let oor = asm.push_slice(2, 100, 100, pool.alloc(2, 100));
-    assert!(oor.events.contains(&AssemblerEvent::DroppedOutOfRange { slice_id: 2 }));
+    assert!(
+        oor.events
+            .contains(&AssemblerEvent::DroppedOutOfRange { slice_id: 2 })
+    );
     assert_eq!(pool.total_live(), 0);
 
     // Duplicate (ts, slice_id) replaces payload and drops the old buffer immediately.
@@ -476,7 +479,9 @@ fn ready_frame_count_and_try_pin_latest_ready_drain_backlog_and_release_handles(
 
     // try_pin_latest_ready selects newest complete (T2), immediately drops T1 handles,
     // preserves incomplete future T3, and pins T2 as active_frame.
-    let pinned = asm.try_pin_latest_ready(t2 + 500_000).expect("latest ready frame");
+    let pinned = asm
+        .try_pin_latest_ready(t2 + 500_000)
+        .expect("latest ready frame");
     assert_eq!(pinned.timestamp_ns, t2);
     assert!(pinned.is_complete);
     assert!(!pinned.is_carryover_partial);
@@ -506,4 +511,39 @@ fn ready_frame_count_and_try_pin_latest_ready_drain_backlog_and_release_handles(
 
     asm.release_active_frame();
     assert_eq!(pool.total_live(), 0);
+}
+
+#[test]
+fn partial_carryover_presents_latest_healthy_slice_at_actual_render_deadline() {
+    let mut cfg = AssemblerConfig::new(2);
+    cfg.policy = SliceAssemblyPolicy::PartialCarryover;
+    cfg.timeout_ns = 6_666_666;
+    cfg.carryover_grace_frames = 2;
+    let mut asm = SliceFrameAssembler::new(cfg).unwrap();
+
+    for frame in 1..=5 {
+        let start = frame * 11_111_111;
+        asm.push_slice(0, start, start, start);
+        let ready = asm.try_pin_ready(start + 8_888_888);
+        if frame <= 2 {
+            assert!(ready.is_none());
+        } else {
+            let ready = ready.unwrap();
+            assert_eq!(ready.timestamp_ns, start);
+            assert_eq!(ready.slice(0), Some(&start));
+            assert_eq!(ready.missing_mask(), 0b10);
+        }
+    }
+}
+
+#[test]
+fn final_slice_after_assembly_timeout_cannot_complete_a_frame() {
+    let mut cfg = AssemblerConfig::new(2);
+    cfg.timeout_ns = 6_666_666;
+    let mut asm = SliceFrameAssembler::new(cfg).unwrap();
+    asm.push_slice(0, 11_111_111, 0, 0);
+    let outcome = asm.push_slice(1, 11_111_111, 7_500_000, 1);
+    assert_eq!(outcome.completed_timestamp_ns, None);
+    assert!(asm.try_pin_ready(8_888_888).is_none());
+    assert_eq!(asm.window_len(), 0);
 }

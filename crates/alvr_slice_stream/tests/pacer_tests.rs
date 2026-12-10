@@ -126,7 +126,10 @@ fn thin_margin_advances_server_vsync_earlier_and_respects_slew_and_wrap_bounds()
         assert!(pacer.stats().wrapped_phase_offset_us < cfg.frame_interval_us);
     }
 
-    assert!(saw_negative, "thin queue margin must advance server VSync earlier");
+    assert!(
+        saw_negative,
+        "thin queue margin must advance server VSync earlier"
+    );
 }
 
 #[test]
@@ -153,4 +156,19 @@ fn high_jitter_clamps_target_margin_and_refresh_rate_change_resets_window() {
     pacer.set_frame_interval_us(8_333);
     assert_eq!(pacer.stats().observed_frames, 0);
     assert_eq!(pacer.config().frame_interval_us, 8_333);
+}
+
+#[test]
+fn missed_deadline_advances_phase_without_warming_latency_window() {
+    let cfg = VsyncPacerConfig::for_refresh_rate(90.0);
+    let mut pacer = SliceVsyncPacer::new(cfg);
+    for _ in 0..cfg.min_warmup_samples {
+        assert_eq!(pacer.observe_deadline_miss(), -(cfg.late_backoff_us as i32));
+    }
+    let first_timed_frame = pacer.observe(VsyncPacerSample {
+        assembler_queue_us: 8_000,
+        ..Default::default()
+    });
+    assert_eq!(first_timed_frame.phase_shift_us, 0);
+    assert_eq!(first_timed_frame.p10_assembler_queue_us, 8_000);
 }

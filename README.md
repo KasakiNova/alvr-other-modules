@@ -81,20 +81,17 @@ bash scripts/verify_compliance.sh
 
 ## ALVR Submodule Integration
 
-Mount this repository (`alvr-modules`, hosting `alvr_slice_stream`, its `cpp/server/` multi-encoder pool, and its `shaders/`) as an optional Git submodule outside ALVR's default workspace members:
+Mount this repository (`alvr-modules`, hosting `alvr_slice_stream`, its `cpp/server/` multi-encoder pool, and its `shaders/`) as a required Git submodule outside ALVR's default workspace members:
 
 ```bash
 git submodule update --init alvr-modules
 ```
 
-Integration is strictly opt-in behind the Cargo feature `slice-stream-gpl` and the dedicated `xtask` build flag `--slice-stream-gpl` (kept separate from ALVR's existing Windows FFmpeg `--gpl` flag):
+The `alvr-modules` submodule is required for streamer, server, and client builds. Their `slice-stream-gpl` Cargo feature is enabled by default, so the matching `xtask` build/package commands need no separate flag. Distributed binaries must include the module's license and corresponding source.
 
-- **Default MIT ALVR build** (no `--slice-stream-gpl`): Does not compile or link `alvr-slice-stream`; `cargo tree` and `cargo xtask check-licenses` remain 100% permissive.
-- **GPL-enabled sliced streaming build**: Pass `--slice-stream-gpl` to ALVR `xtask` build/package commands (e.g., `cargo xtask build-streamer --release --slice-stream-gpl`, `cargo xtask build-client --release --slice-stream-gpl`).
-  - Note: On Windows, combining `--gpl` (prebuilt FFmpeg) with `--slice-stream-gpl` is rejected by `xtask` unless the FFmpeg build is explicitly verified GPLv3-compatible.
+Windows release packages omit the FFmpeg software encoder because the prebuilt FFmpeg bundle has no pinned corresponding source; hardware encoder backends remain enabled.
 
 ## GPLv3 Compliance Notice for Combined Binaries
 
-- **Unmodified / Default ALVR Builds**: Stock ALVR builds compiled **without** `slice-stream-gpl` contain zero code from `alvr-slice-stream` and continue to be governed solely by ALVR's **MIT License**.
-- **Combined Builds (`slice-stream-gpl` Enabled)**: Any executable, shared library, or Android APK compiled or linked with `alvr-slice-stream` enabled constitutes a combined work governed **as a whole by the GNU General Public License v3.0 or later (`GPL-3.0-or-later`)** under GPLv3 §§5–6.
-- **Distribution Obligations**: Anyone who distributes or conveys binaries built with `slice-stream-gpl` enabled MUST include this license notice, a verbatim copy of [`LICENSE`](LICENSE) (GNU GPL v3.0), and make the Corresponding Source for the entire combined work available under GPLv3 terms.
+- **Default streamer, server, and client builds**: These include `alvr-slice-stream` and are governed as a combined work by the GNU General Public License v3.0 or later (`GPL-3.0-or-later`) under GPLv3 §§5–6.
+- **Distribution Obligations**: Anyone who distributes or conveys these binaries MUST include this license notice, a verbatim copy of [`LICENSE`](LICENSE) (GNU GPL v3.0), and make the Corresponding Source for the entire combined work available under GPLv3 terms.

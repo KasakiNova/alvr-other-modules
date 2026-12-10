@@ -125,7 +125,9 @@ pub struct AssembledFrame<T> {
 impl<T> AssembledFrame<T> {
     #[must_use]
     pub fn slice(&self, slice_id: u8) -> Option<&T> {
-        self.slices.get(usize::from(slice_id)).and_then(Option::as_ref)
+        self.slices
+            .get(usize::from(slice_id))
+            .and_then(Option::as_ref)
     }
 
     #[must_use]
@@ -358,6 +360,22 @@ impl<T> SliceFrameAssembler<T> {
             };
         }
 
+        if self.window.get(&timestamp_ns).is_some_and(|slot| {
+            !slot.is_complete
+                && now_ns.saturating_sub(slot.first_arrival_ns) >= self.config.timeout_ns
+        }) {
+            drop(payload);
+            self.stats.stale_slices_dropped += 1;
+            events.push(AssemblerEvent::DroppedStale {
+                timestamp_ns,
+                slice_id,
+            });
+            return PushOutcome {
+                completed_timestamp_ns: None,
+                events,
+            };
+        }
+
         // Rule T3: Enforce strict window slot bound before creating a new entry.
         if !self.window.contains_key(&timestamp_ns) {
             if self.window.len() >= self.config.window_slots {
@@ -429,7 +447,7 @@ impl<T> SliceFrameAssembler<T> {
             completed_timestamp_ns = Some(timestamp_ns);
             self.stats.frames_completed += 1;
 
-            // Rule T4: Immediately prune all older slots `< timestamp_ns` to release their handles.
+            // No predecessor can supersede this complete frame.
             let pruned = self.prune_older_than(timestamp_ns);
             self.stats.stale_predecessors_pruned += pruned as u64;
             events.push(AssemblerEvent::FrameCompleted {
@@ -500,7 +518,6 @@ impl<T> SliceFrameAssembler<T> {
     ///   (`is_carryover_partial = true`) so healthy slices continue updating during IDR recovery.
     pub fn try_take_ready(&mut self, now_ns: u64) -> Option<AssembledFrame<T>> {
         self.release_active_frame();
-        let _ = self.prune_expired(now_ns);
 
         // Prefer the newest complete frame in the window to minimize display latency.
         if let Some(frame) = self.take_newest_complete() {
@@ -525,6 +542,7 @@ impl<T> SliceFrameAssembler<T> {
             self.stats.partial_carryovers += 1;
             return Some(slot.into_assembled(newest_partial_ts, self.expected_mask, true));
         }
+        let _ = self.prune_expired(now_ns);
 
         None
     }

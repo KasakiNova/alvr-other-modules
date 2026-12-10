@@ -96,6 +96,18 @@ pub struct ClientFrameTimestampsNs {
 }
 
 impl SliceClientFrameMetrics {
+    /// Uses the reserved zero slice count to report a render deadline without frame timings.
+    pub fn missed_deadline(predicted_display_timestamp_ns: u64) -> Self {
+        Self {
+            target_timestamp_ns: predicted_display_timestamp_ns,
+            ..Self::default()
+        }
+    }
+
+    pub fn is_deadline_miss(&self) -> bool {
+        self.slice_count == 0
+    }
+
     /// Derives clock-domain-safe microsecond stage durations from raw client
     /// monotonic nanosecond probes.
     #[must_use]
@@ -200,7 +212,10 @@ impl ServerFrameEncodeRecord {
     /// Server-side stagger between first and last slice encode completion (us).
     #[must_use]
     pub fn server_enc_tail_us(&self) -> u32 {
-        match (self.t_first_slice_enc_done_ns, self.t_last_slice_enc_done_ns) {
+        match (
+            self.t_first_slice_enc_done_ns,
+            self.t_last_slice_enc_done_ns,
+        ) {
             (Some(first), Some(last)) => ns_delta_to_us(last, first),
             _ => 0,
         }
@@ -234,11 +249,7 @@ impl ServerFrameEncodeAccumulator {
 
     /// Creates an accumulator with explicit bounded ring and history capacities.
     #[must_use]
-    pub fn with_capacities(
-        slice_count: u8,
-        ring_capacity: usize,
-        history_capacity: usize,
-    ) -> Self {
+    pub fn with_capacities(slice_count: u8, ring_capacity: usize, history_capacity: usize) -> Self {
         let clamped_count = usize::from(slice_count).clamp(1, MAX_SLICES) as u8;
         let ring_cap = ring_capacity.max(1);
         let history_cap = history_capacity.max(1);
@@ -605,9 +616,8 @@ impl SliceFrameTelemetry {
 
         let congestion_adjusted_network_us =
             effective_network_us.saturating_add(weighted_excess_us);
-        let effective_decoder_latency_us = client
-            .full_dec_span_us
-            .saturating_sub(excess_rx_spread_us);
+        let effective_decoder_latency_us =
+            client.full_dec_span_us.saturating_sub(excess_rx_spread_us);
         let pipeline_overlap_saved_us = server_enc_tail_us.saturating_sub(excess_rx_spread_us);
 
         Self {

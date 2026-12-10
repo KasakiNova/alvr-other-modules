@@ -51,10 +51,9 @@ impl CropRect {
             && self.bottom <= buf.height
     }
 
-    /// Resolves effective half-open crop rect using priority:
-    /// 1. `AImage_getCropRect` (API 24+, half-open),
-    /// 2. `AMediaFormat` `"crop"` rect (converted from inclusive),
-    /// 3. Negotiated pre-alignment `(valid_width, valid_height)` clamped to `buf`.
+    /// Uses the first valid decoder crop for the origin and bounds (AImage, then MediaFormat).
+    /// The encoder copies only the negotiated content into the aligned surface; never sample
+    /// beyond that content even if the decoder reports the entire coded surface as visible.
     #[must_use]
     pub fn resolve_with_fallback(
         aimage_crop: Option<Self>,
@@ -63,22 +62,17 @@ impl CropRect {
         valid_height: u32,
         buf: BufferExtent,
     ) -> Self {
-        if let Some(c) = aimage_crop
-            && c.is_valid_within(buf)
-        {
-            return c;
-        }
-        if let Some(c) = format_crop
-            && c.is_valid_within(buf)
-        {
-            return c;
-        }
-        Self {
-            left: 0,
-            top: 0,
-            right: valid_width.min(buf.width).max(1),
-            bottom: valid_height.min(buf.height).max(1),
-        }
+        let crop = aimage_crop
+            .filter(|crop| crop.is_valid_within(buf))
+            .or_else(|| format_crop.filter(|crop| crop.is_valid_within(buf)))
+            .unwrap_or_else(|| Self::new(0, 0, buf.width.max(1), buf.height.max(1)));
+
+        Self::new(
+            crop.left,
+            crop.top,
+            crop.left + crop.width().min(valid_width.max(1)),
+            crop.top + crop.height().min(valid_height.max(1)),
+        )
     }
 }
 

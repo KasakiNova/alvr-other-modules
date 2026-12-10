@@ -27,141 +27,145 @@ namespace alvr_slice_stream {
 
 namespace {
 
-uint64_t SteadyNowUs() {
-    return static_cast<uint64_t>(
-        std::chrono::duration_cast<std::chrono::microseconds>(
-            std::chrono::steady_clock::now().time_since_epoch()
+    uint64_t SteadyNowUs() {
+        return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                                         std::chrono::steady_clock::now().time_since_epoch()
         )
-            .count()
-    );
-}
-
-uint32_t FindMemoryType(
-    alvr::VkContext const& ctx, vk::MemoryPropertyFlags properties, uint32_t type_bits
-) {
-    auto prop = ctx.physDev.getMemoryProperties();
-    for (uint32_t i = 0; i < prop.memoryTypeCount; ++i) {
-        if ((prop.memoryTypes[i].propertyFlags & properties) == properties
-            && (type_bits & (1u << i))) {
-            return i;
-        }
+                                         .count());
     }
-    throw std::runtime_error("No matching Vulkan device-local memory type for slice image");
-}
 
-struct SliceVkSurface {
-    vk::Image image = VK_NULL_HANDLE;
-    vk::DeviceMemory memory = VK_NULL_HANDLE;
-    VkImageCreateInfo image_ci {};
-    VkDeviceSize alloc_size = 0;
-    alvr::DrmImage drm {};
-    std::unique_ptr<alvr::VkFrame> frame;
-
-    void Destroy(alvr::VkContext& ctx) {
-        frame.reset();
-        if (drm.fd >= 0) {
-            close(drm.fd);
-            drm.fd = -1;
+    uint32_t FindMemoryType(
+        alvr::VkContext const& ctx, vk::MemoryPropertyFlags properties, uint32_t type_bits
+    ) {
+        auto prop = ctx.physDev.getMemoryProperties();
+        for (uint32_t i = 0; i < prop.memoryTypeCount; ++i) {
+            if ((prop.memoryTypes[i].propertyFlags & properties) == properties
+                && (type_bits & (1u << i))) {
+                return i;
+            }
         }
-        if (image) {
-            ctx.dev.destroy(image);
-            image = VK_NULL_HANDLE;
-        }
-        if (memory) {
-            ctx.dev.free(memory);
-            memory = VK_NULL_HANDLE;
-        }
+        throw std::runtime_error("No matching Vulkan device-local memory type for slice image");
     }
-};
 
-SliceVkSurface CreateSliceSurface(
-    alvr::VkContext& ctx,
-    const alvr::render::Output& source_output,
-    uint32_t encoded_w,
-    uint32_t encoded_h
-) {
-    SliceVkSurface surf {};
-    const bool use_opaque_fd = (ctx.meta.vendor == alvr::Vendor::Nvidia);
+    struct SliceVkSurface {
+        vk::Image image = VK_NULL_HANDLE;
+        vk::DeviceMemory memory = VK_NULL_HANDLE;
+        VkImageCreateInfo image_ci { };
+        VkDeviceSize alloc_size = 0;
+        alvr::DrmImage drm { };
+        std::unique_ptr<alvr::VkFrame> frame;
 
-    vk::ImageCreateInfo img_ci {
-        .imageType = vk::ImageType::e2D,
-        .format = static_cast<vk::Format>(source_output.imageCI.format),
-        .extent = { encoded_w, encoded_h, 1 },
-        .mipLevels = 1,
-        .arrayLayers = 1,
-        .samples = vk::SampleCountFlagBits::e1,
-        .tiling = use_opaque_fd ? vk::ImageTiling::eOptimal : vk::ImageTiling::eLinear,
-        .usage = vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eTransferSrc
-            | vk::ImageUsageFlagBits::eSampled,
-        .sharingMode = vk::SharingMode::eExclusive,
-        .initialLayout = vk::ImageLayout::eUndefined,
+        void Destroy(alvr::VkContext& ctx) {
+            frame.reset();
+            if (drm.fd >= 0) {
+                close(drm.fd);
+                drm.fd = -1;
+            }
+            if (image) {
+                ctx.dev.destroy(image);
+                image = VK_NULL_HANDLE;
+            }
+            if (memory) {
+                ctx.dev.free(memory);
+                memory = VK_NULL_HANDLE;
+            }
+        }
     };
 
-    vk::ExternalMemoryImageCreateInfo ext_ci {
-        .handleTypes = use_opaque_fd ? vk::ExternalMemoryHandleTypeFlagBits::eOpaqueFd
-                                     : vk::ExternalMemoryHandleTypeFlagBits::eDmaBufEXT,
-    };
-    img_ci.pNext = &ext_ci;
+    SliceVkSurface CreateSliceSurface(
+        alvr::VkContext& ctx,
+        const alvr::render::Output& source_output,
+        uint32_t encoded_w,
+        uint32_t encoded_h
+    ) {
+        SliceVkSurface surf { };
+        const bool use_opaque_fd = (ctx.meta.vendor == alvr::Vendor::Nvidia);
 
-    surf.image = ctx.dev.createImage(img_ci);
-    surf.image_ci = static_cast<VkImageCreateInfo>(img_ci);
-    surf.image_ci.pNext = nullptr;
-
-    auto mem_reqs = ctx.dev.getImageMemoryRequirements(surf.image);
-    surf.alloc_size = mem_reqs.size;
-
-    vk::ExportMemoryAllocateInfo export_info {
-        .handleTypes = ext_ci.handleTypes,
-    };
-    vk::MemoryDedicatedAllocateInfo dedicated_info {
-        .pNext = &export_info,
-        .image = surf.image,
-    };
-    vk::MemoryAllocateInfo alloc_info {
-        .pNext = &dedicated_info,
-        .allocationSize = mem_reqs.size,
-        .memoryTypeIndex
-        = FindMemoryType(ctx, vk::MemoryPropertyFlagBits::eDeviceLocal, mem_reqs.memoryTypeBits),
-    };
-    surf.memory = ctx.dev.allocateMemory(alloc_info);
-    ctx.dev.bindImageMemory(surf.image, surf.memory, 0);
-
-    if (!use_opaque_fd) {
-        vk::MemoryGetFdInfoKHR fd_info {
-            .memory = surf.memory,
-            .handleType = vk::ExternalMemoryHandleTypeFlagBits::eDmaBufEXT,
+        vk::ImageCreateInfo img_ci {
+            .imageType = vk::ImageType::e2D,
+            .format = static_cast<vk::Format>(source_output.imageCI.format),
+            .extent = { encoded_w, encoded_h, 1 },
+            .mipLevels = 1,
+            .arrayLayers = 1,
+            .samples = vk::SampleCountFlagBits::e1,
+            .tiling = use_opaque_fd ? vk::ImageTiling::eOptimal : vk::ImageTiling::eLinear,
+            .usage = vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eTransferSrc
+                | vk::ImageUsageFlagBits::eSampled,
+            .sharingMode = vk::SharingMode::eExclusive,
+            .initialLayout = vk::ImageLayout::eUndefined,
         };
-        surf.drm.fd = ctx.dev.getMemoryFdKHR(fd_info, ctx.dispatch);
-        surf.drm.format = source_output.drm.format;
-        surf.drm.modifier = 0; // DRM_FORMAT_MOD_LINEAR
-        surf.drm.planes = 1;
-        auto sub_layout = ctx.dev.getImageSubresourceLayout(
-            surf.image, vk::ImageSubresource { vk::ImageAspectFlagBits::eColor, 0, 0 }
-        );
-        surf.drm.strides[0] = static_cast<uint32_t>(sub_layout.rowPitch);
-        surf.drm.offsets[0] = static_cast<uint32_t>(sub_layout.offset);
-    }
 
-    surf.frame = std::make_unique<alvr::VkFrame>(
-        ctx, surf.image, surf.image_ci, surf.alloc_size, surf.memory, surf.drm
-    );
-    return surf;
-}
+        vk::ExternalMemoryImageCreateInfo ext_ci {
+            .handleTypes = use_opaque_fd ? vk::ExternalMemoryHandleTypeFlagBits::eOpaqueFd
+                                         : vk::ExternalMemoryHandleTypeFlagBits::eDmaBufEXT,
+        };
+        img_ci.pNext = &ext_ci;
+
+        surf.image = ctx.dev.createImage(img_ci);
+        surf.image_ci = static_cast<VkImageCreateInfo>(img_ci);
+        surf.image_ci.pNext = nullptr;
+
+        auto mem_reqs = ctx.dev.getImageMemoryRequirements(surf.image);
+        surf.alloc_size = mem_reqs.size;
+
+        vk::ExportMemoryAllocateInfo export_info {
+            .handleTypes = ext_ci.handleTypes,
+        };
+        vk::MemoryDedicatedAllocateInfo dedicated_info {
+            .pNext = &export_info,
+            .image = surf.image,
+        };
+        vk::MemoryAllocateInfo alloc_info {
+            .pNext = &dedicated_info,
+            .allocationSize = mem_reqs.size,
+            .memoryTypeIndex = FindMemoryType(
+                ctx, vk::MemoryPropertyFlagBits::eDeviceLocal, mem_reqs.memoryTypeBits
+            ),
+        };
+        surf.memory = ctx.dev.allocateMemory(alloc_info);
+        ctx.dev.bindImageMemory(surf.image, surf.memory, 0);
+
+        if (!use_opaque_fd) {
+            vk::MemoryGetFdInfoKHR fd_info {
+                .memory = surf.memory,
+                .handleType = vk::ExternalMemoryHandleTypeFlagBits::eDmaBufEXT,
+            };
+            surf.drm.fd = ctx.dev.getMemoryFdKHR(fd_info, ctx.dispatch);
+            surf.drm.format = source_output.drm.format;
+            surf.drm.modifier = 0; // DRM_FORMAT_MOD_LINEAR
+            surf.drm.planes = 1;
+            auto sub_layout = ctx.dev.getImageSubresourceLayout(
+                surf.image, vk::ImageSubresource { vk::ImageAspectFlagBits::eColor, 0, 0 }
+            );
+            surf.drm.strides[0] = static_cast<uint32_t>(sub_layout.rowPitch);
+            surf.drm.offsets[0] = static_cast<uint32_t>(sub_layout.offset);
+        }
+
+        surf.frame = std::make_unique<alvr::VkFrame>(
+            ctx, surf.image, surf.image_ci, surf.alloc_size, surf.memory, surf.drm
+        );
+        return surf;
+    }
 
 } // namespace
 
 struct LinuxSliceEncoderPool::LinuxSliceWorker {
+    // Single-slot mailbox: one actual input in-flight per slice. The dispatch
+    // thread blocks until the worker drains the current slot before starting
+    // the next copy.
+    static constexpr uint32_t kSlots = 1;
+
     enum class SlotState : uint8_t { Idle = 0, Ready = 1, Encoding = 2 };
 
     uint8_t slice_id = 0;
-    AlvrSliceDescriptorC desc {};
-    SliceVkSurface surface {};
+    AlvrSliceDescriptorC desc { };
+    SliceVkSurface surface { };
     std::unique_ptr<alvr::EncodePipeline> pipeline;
     vk::CommandPool cmd_pool = VK_NULL_HANDLE;
-    vk::CommandBuffer cmd_buf[kNumSliceSlots] {};
-    vk::Fence copy_fence[kNumSliceSlots] {};
-    SlotState slot_state[kNumSliceSlots] = { SlotState::Idle, SlotState::Idle };
-    SliceEncodeRequest slot_req[kNumSliceSlots] {};
+    vk::CommandBuffer cmd_buf[kSlots] { };
+    vk::Fence copy_fence[kSlots] { };
+    SlotState slot_state[kSlots] = { SlotState::Idle };
+    SliceEncodeRequest slot_req[kSlots] { };
     std::mutex mutex;
     std::condition_variable cv;
     std::thread thread;
@@ -224,10 +228,10 @@ bool LinuxSliceEncoderPool::Initialize(
             vk::CommandBufferAllocateInfo alloc_ci {
                 .commandPool = worker->cmd_pool,
                 .level = vk::CommandBufferLevel::ePrimary,
-                .commandBufferCount = kNumSliceSlots,
+                .commandBufferCount = LinuxSliceWorker::kSlots,
             };
             auto bufs = vk_ctx.dev.allocateCommandBuffers(alloc_ci);
-            for (uint32_t s = 0; s < kNumSliceSlots; ++s) {
+            for (uint32_t s = 0; s < LinuxSliceWorker::kSlots; ++s) {
                 worker->cmd_buf[s] = bufs[s];
                 worker->copy_fence[s] = vk_ctx.dev.createFence(
                     vk::FenceCreateInfo { .flags = vk::FenceCreateFlagBits::eSignaled }
@@ -238,8 +242,8 @@ bool LinuxSliceEncoderPool::Initialize(
         }
     } catch (const std::exception& e) {
         Warn(
-            "[slice-stream] Linux multi-encoder pool init failed for %u slices (%s); "
-            "falling back to stock single-stream encoder.",
+            "[slice-stream] Linux multi-encoder pool init failed for %u slices (%s); aborting "
+            "negotiation.",
             static_cast<unsigned>(config.slice_count),
             e.what()
         );
@@ -258,35 +262,47 @@ bool LinuxSliceEncoderPool::Initialize(
     for (auto& worker : m_workers) {
         LinuxSliceWorker* raw = worker.get();
         worker->thread = std::thread([this, raw]() {
-            uint32_t next_slot = 0;
             while (true) {
-                SliceEncodeRequest req {};
+                SliceEncodeRequest req { };
                 {
                     std::unique_lock<std::mutex> lock(raw->mutex);
                     raw->cv.wait(lock, [&]() {
                         return raw->exiting
-                            || raw->slot_state[next_slot] == LinuxSliceWorker::SlotState::Ready;
+                            || raw->slot_state[0] == LinuxSliceWorker::SlotState::Ready;
                     });
                     if (raw->exiting) {
                         break;
                     }
-                    raw->slot_state[next_slot] = LinuxSliceWorker::SlotState::Encoding;
-                    req = raw->slot_req[next_slot];
+                    raw->slot_state[0] = LinuxSliceWorker::SlotState::Encoding;
+                    req = raw->slot_req[0];
                 }
 
                 try {
-                    (void)m_vkCtx->dev.waitForFences(
-                        raw->copy_fence[next_slot], VK_TRUE, 1'000'000'000ULL
-                    );
+                    // The copy fence MUST gate reads: if it times out or fails,
+                    // the surface does not contain valid pixels and we must not
+                    // hand it to the encoder.
+                    auto fence_result
+                        = m_vkCtx->dev.waitForFences(raw->copy_fence[0], VK_TRUE, 1'000'000'000ULL);
+                    if (fence_result != vk::Result::eSuccess) {
+                        Error(
+                            "[slice-stream] copy fence wait failed (%d)",
+                            static_cast<int>(fence_result)
+                        );
+                        ReportSliceEncoderFailure();
+                        std::lock_guard<std::mutex> lock(raw->mutex);
+                        raw->exiting = true;
+                        raw->cv.notify_all();
+                        return;
+                    }
                     if (req.reconfigure_bitrate) {
-                        FfiDynamicEncoderParams slice_params {};
+                        FfiDynamicEncoderParams slice_params { };
                         slice_params.updated = 1;
                         slice_params.bitrate_bps = req.target_bps;
                         slice_params.framerate = req.framerate;
                         raw->pipeline->SetParams(slice_params);
                     }
                     raw->pipeline->PushFrame(req.target_timestamp_ns, req.insert_idr);
-                    alvr::FramePacket pkt {};
+                    alvr::FramePacket pkt { };
                     if (raw->pipeline->GetEncoded(pkt)) {
                         const uint64_t done_us = SteadyNowUs();
                         const uint32_t offset_us = (done_us >= req.submit_time_us)
@@ -316,10 +332,9 @@ bool LinuxSliceEncoderPool::Initialize(
 
                 {
                     std::lock_guard<std::mutex> lock(raw->mutex);
-                    raw->slot_state[next_slot] = LinuxSliceWorker::SlotState::Idle;
+                    raw->slot_state[0] = LinuxSliceWorker::SlotState::Idle;
                 }
                 raw->cv.notify_all();
-                next_slot = (next_slot + 1) % kNumSliceSlots;
             }
         });
     }
@@ -359,7 +374,7 @@ void LinuxSliceEncoderPool::Shutdown(alvr::VkContext& vk_ctx) {
         }
         worker->pipeline.reset();
         worker->surface.Destroy(vk_ctx);
-        for (uint32_t s = 0; s < kNumSliceSlots; ++s) {
+        for (uint32_t s = 0; s < LinuxSliceWorker::kSlots; ++s) {
             if (worker->copy_fence[s]) {
                 vk_ctx.dev.destroy(worker->copy_fence[s]);
                 worker->copy_fence[s] = VK_NULL_HANDLE;
@@ -377,9 +392,7 @@ void LinuxSliceEncoderPool::Shutdown(alvr::VkContext& vk_ctx) {
 }
 
 void LinuxSliceEncoderPool::SubmitFrame(
-    alvr::VkContext& vk_ctx,
-    const alvr::render::Output& source_output,
-    uint64_t target_timestamp_ns
+    alvr::VkContext& vk_ctx, const alvr::render::Output& source_output, uint64_t target_timestamp_ns
 ) {
     if (!m_initialized) {
         return;
@@ -395,14 +408,16 @@ void LinuxSliceEncoderPool::SubmitFrame(
         }
     }
 
-    std::array<uint64_t, ALVR_SLICE_MAX_COUNT> slice_bps {};
+    std::array<uint64_t, ALVR_SLICE_MAX_COUNT> slice_bps { };
     const uint32_t reconfig_mask
         = m_bitrateSplitter.Distribute(m_lastKnownBitrateBps, m_lastKnownFramerate, slice_bps);
     const uint64_t submit_time_us = SteadyNowUs();
     const uint32_t idr_mask = m_idrState.TakeDueIdrMask(submit_time_us);
 
     const uint64_t frame_index = m_frameIndex++;
-    const uint32_t slot = static_cast<uint32_t>(frame_index % kNumSliceSlots);
+    // Single-slot mailbox: always copy into slot 0. The dispatch thread
+    // blocks on slot 0 being Idle (worker drained) before starting the next copy.
+    constexpr uint32_t slot = 0;
 
     for (size_t i = 0; i < m_workers.size(); ++i) {
         auto& worker = m_workers[i];
@@ -419,8 +434,9 @@ void LinuxSliceEncoderPool::SubmitFrame(
 
         auto cmd = worker->cmd_buf[slot];
         cmd.reset();
-        cmd.begin(vk::CommandBufferBeginInfo {
-            .flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit });
+        cmd.begin(
+            vk::CommandBufferBeginInfo { .flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit }
+        );
 
         vk::ImageMemoryBarrier to_dst {
             .srcAccessMask = vk::AccessFlagBits::eNone,
@@ -433,9 +449,9 @@ void LinuxSliceEncoderPool::SubmitFrame(
         cmd.pipelineBarrier(
             vk::PipelineStageFlagBits::eTopOfPipe,
             vk::PipelineStageFlagBits::eTransfer,
-            {},
-            {},
-            {},
+            { },
+            { },
+            { },
             to_dst
         );
 
@@ -466,9 +482,9 @@ void LinuxSliceEncoderPool::SubmitFrame(
         cmd.pipelineBarrier(
             vk::PipelineStageFlagBits::eTransfer,
             vk::PipelineStageFlagBits::eBottomOfPipe,
-            {},
-            {},
-            {},
+            { },
+            { },
+            { },
             to_general
         );
         cmd.end();
@@ -481,7 +497,7 @@ void LinuxSliceEncoderPool::SubmitFrame(
         vk_ctx.useQueue([&](vk::Queue& q) { q.submit(submit, worker->copy_fence[slot]); });
 
         const uint32_t bit = 1u << static_cast<uint32_t>(i);
-        SliceEncodeRequest req {};
+        SliceEncodeRequest req { };
         req.slice_id = worker->slice_id;
         req.slice_count = m_config.slice_count;
         req.frame_index = frame_index;

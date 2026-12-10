@@ -88,8 +88,8 @@ impl VsyncPacerConfig {
         } else {
             90.0
         };
-        let frame_interval_us = ((1_000_000.0 / f64::from(hz)).round() as u32)
-            .max(MIN_FRAME_INTERVAL_US);
+        let frame_interval_us =
+            ((1_000_000.0 / f64::from(hz)).round() as u32).max(MIN_FRAME_INTERVAL_US);
         Self {
             frame_interval_us,
             ..Self::default()
@@ -111,7 +111,8 @@ impl VsyncPacerConfig {
         } else {
             DEFAULT_PACER_MAX_MARGIN_RATIO
         };
-        let max_by_ratio = (f64::from(self.effective_frame_interval_us()) * f64::from(ratio)).round() as u32;
+        let max_by_ratio =
+            (f64::from(self.effective_frame_interval_us()) * f64::from(ratio)).round() as u32;
         max_by_ratio.max(self.min_margin_us)
     }
 }
@@ -238,6 +239,24 @@ impl SliceVsyncPacer {
         self.stats = VsyncPacerStats::default();
     }
 
+    /// Advances phase on a missed render deadline without adding fabricated latency samples.
+    pub fn observe_deadline_miss(&mut self) -> i32 {
+        self.stats.observed_frames = self.stats.observed_frames.saturating_add(1);
+        self.record_backoff()
+    }
+
+    fn record_backoff(&mut self) -> i32 {
+        let shift = -(self
+            .config
+            .late_backoff_us
+            .min(self.config.effective_max_slew_us()) as i32);
+        if shift != 0 {
+            self.record_shift(shift);
+            self.stats.late_backoff_count = self.stats.late_backoff_count.saturating_add(1);
+        }
+        shift
+    }
+
     /// Feeds one completed (or late/dropped) frame telemetry sample and computes the bounded
     /// per-frame server VSync phase shift `phase_shift_us`.
     pub fn observe(&mut self, sample: VsyncPacerSample) -> VsyncPacerDecision {
@@ -247,9 +266,17 @@ impl SliceVsyncPacer {
             .dec_skew_us
             .saturating_add(sample.excess_rx_spread_us);
 
-        push_bounded(&mut self.queue_window, sample.assembler_queue_us, self.config.window_size);
+        push_bounded(
+            &mut self.queue_window,
+            sample.assembler_queue_us,
+            self.config.window_size,
+        );
         push_bounded(&mut self.jitter_window, jitter_us, self.config.window_size);
-        push_bounded(&mut self.vsync_window, sample.vsync_queue_us, self.config.window_size);
+        push_bounded(
+            &mut self.vsync_window,
+            sample.vsync_queue_us,
+            self.config.window_size,
+        );
 
         let p10_assembler_queue_us = percentile_u32(&self.queue_window, 10, 100);
         let p95_jitter_us = percentile_u32(&self.jitter_window, 95, 100);
@@ -267,12 +294,7 @@ impl SliceVsyncPacer {
 
         // Immediate safety backoff on any late/dropped frame so we never starve Quest's compositor.
         if sample.frame_dropped_or_late {
-            let backoff = self.config.late_backoff_us.min(max_slew) as i32;
-            let phase_shift_us = -backoff;
-            if phase_shift_us != 0 {
-                self.record_shift(phase_shift_us);
-                self.stats.late_backoff_count = self.stats.late_backoff_count.saturating_add(1);
-            }
+            let phase_shift_us = self.record_backoff();
             return VsyncPacerDecision {
                 phase_shift_us,
                 target_margin_us,

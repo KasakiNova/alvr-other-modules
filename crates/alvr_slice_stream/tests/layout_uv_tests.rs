@@ -347,4 +347,63 @@ fn revision3_both_eyes_sbs_pre_crop_stereo_seam_with_right_side_padding() {
         ),
         CropRect::new(0, 0, 2064, 528)
     );
+
+    // Keep the decoder's origin, cap an oversized crop and never expand a smaller one.
+    let padded_crop = CropRect::new(16, 8, 2096, 568);
+    let valid_crop = CropRect::new(16, 8, 2080, 536);
+    assert_eq!(
+        CropRect::resolve_with_fallback(Some(padded_crop), Some(fmt_crop), 2064, 528, buf),
+        valid_crop,
+    );
+    assert_eq!(
+        CropRect::resolve_with_fallback(None, Some(padded_crop), 2064, 528, buf),
+        valid_crop,
+    );
+    assert_eq!(
+        CropRect::resolve_with_fallback(Some(valid_crop), None, 2080, 544, buf),
+        valid_crop,
+    );
+}
+
+#[test]
+fn per_eye_strips_keep_black_encoder_padding_out_of_the_seam() {
+    for overlap in [0, 16] {
+        let req = SlicePlanRequest::per_eye_horizontal_strips(3664, 1920, 2, 32, overlap);
+        let slices = SlicePlanner::plan(&req).unwrap();
+        assert_eq!(slices.len(), 4);
+        for eye in [SliceEyeTarget::Left, SliceEyeTarget::Right] {
+            for y in 952..968 {
+                let mut luma = 0.0;
+                for slice in slices.iter().filter(|s| s.eye_target == eye) {
+                    let rect = slice.frame_rect;
+                    if !(rect.y..rect.bottom()).contains(&y) {
+                        continue;
+                    }
+                    let buf = BufferExtent::new(slice.encoded_width, slice.encoded_height);
+                    let crop = CropRect::resolve_with_fallback(
+                        Some(CropRect::new(0, 0, buf.width, buf.height)),
+                        None,
+                        rect.width,
+                        rect.height,
+                        buf,
+                    );
+                    let uv = compute_slice_uv_params(crop, buf, EyeHalf::Full);
+                    let local_y = (y - rect.y) as f32 + 0.5;
+                    let sample_y = sample_uv([0.5, local_y / rect.height as f32], &uv)[1]
+                        * buf.height as f32;
+                    // Bilinear sample of a white strip followed by black alignment padding.
+                    let sample_luma = (rect.height as f32 + 0.5 - sample_y).clamp(0.0, 1.0);
+                    luma += sample_luma * evaluate_feather_weight(
+                        rect.width as f32 * 0.5,
+                        local_y,
+                        rect.width as f32,
+                        rect.height as f32,
+                        slice.overlap_band_px,
+                        12,
+                    );
+                }
+                assert!((luma - 1.0).abs() < 1e-3, "{eye:?} row {y}, overlap {overlap}: {luma}");
+            }
+        }
+    }
 }
