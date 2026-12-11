@@ -59,6 +59,7 @@ pub use telemetry::{
     DEFAULT_CONGESTION_SPREAD_WEIGHT, DEFAULT_URGENT_BITRATE_COOLDOWN_US,
     ServerFrameEncodeAccumulator, ServerFrameEncodeRecord, SliceClientFrameMetrics,
     SliceCongestionDetector, SliceFrameTelemetry, SliceTelemetryJoiner, TelemetryConfig,
+    decode_client_frame_index,
 };
 pub use uv_math::{
     BufferExtent, ColorStandard, CropRect, EyeHalf, SliceUvParams, StagingFboFormat,

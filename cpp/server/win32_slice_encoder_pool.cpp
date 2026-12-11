@@ -359,8 +359,7 @@ void Win32SliceEncoderPool::SubmitFrame(
     const uint32_t idr_mask = m_idrState.TakeDueIdrMask(submit_time_us);
 
     // 3. Select double-buffered ring slot and ensure it is Idle before overwriting.
-    const uint64_t frame_index = m_frameIndex++;
-    const uint32_t slot = static_cast<uint32_t>(frame_index % kNumSliceSlots);
+    const uint32_t slot = static_cast<uint32_t>(m_frameIndex % kNumSliceSlots);
 
     for (auto& worker : m_workers) {
         std::unique_lock<std::mutex> lock(worker->mutex);
@@ -387,6 +386,7 @@ void Win32SliceEncoderPool::SubmitFrame(
     if (needs_fallback_ring && !EnsureSliceRingTextures(staging_texture)) {
         return;
     }
+    const uint64_t frame_index = ++m_frameIndex;
     if (!m_directInputLogged) {
         m_directInputLogged = true;
         if (!needs_fallback_ring) {

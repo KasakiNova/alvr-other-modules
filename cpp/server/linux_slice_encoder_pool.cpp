@@ -262,6 +262,7 @@ bool LinuxSliceEncoderPool::Initialize(
     for (auto& worker : m_workers) {
         LinuxSliceWorker* raw = worker.get();
         worker->thread = std::thread([this, raw]() {
+            SliceEncodeStamps stamps;
             while (true) {
                 SliceEncodeRequest req { };
                 {
@@ -301,23 +302,28 @@ bool LinuxSliceEncoderPool::Initialize(
                         slice_params.framerate = req.framerate;
                         raw->pipeline->SetParams(slice_params);
                     }
-                    raw->pipeline->PushFrame(req.target_timestamp_ns, req.insert_idr);
+                    raw->pipeline->PushFrame(req.frame_index, req.insert_idr);
+                    stamps.Store(req);
                     alvr::FramePacket pkt { };
                     if (raw->pipeline->GetEncoded(pkt)) {
+                        const auto* stamp = stamps.Find(pkt.pts);
+                        if (!stamp) {
+                            throw std::runtime_error("encoded slice has no matching frame index");
+                        }
                         const uint64_t done_us = SteadyNowUs();
-                        const uint32_t offset_us = (done_us >= req.submit_time_us)
-                            ? static_cast<uint32_t>(done_us - req.submit_time_us)
+                        const uint32_t offset_us = (done_us >= stamp->submit_time_us)
+                            ? static_cast<uint32_t>(done_us - stamp->submit_time_us)
                             : 0u;
                         ParseSliceFrameNals(
                             req.slice_id,
                             req.slice_count,
-                            req.frame_index,
+                            stamp->frame_index,
                             req.encoded_width,
                             req.encoded_height,
                             raw->pipeline->GetCodec(),
                             pkt.data,
                             pkt.size,
-                            req.target_timestamp_ns,
+                            stamp->target_timestamp_ns,
                             pkt.isIDR,
                             offset_us
                         );
@@ -414,7 +420,7 @@ void LinuxSliceEncoderPool::SubmitFrame(
     const uint64_t submit_time_us = SteadyNowUs();
     const uint32_t idr_mask = m_idrState.TakeDueIdrMask(submit_time_us);
 
-    const uint64_t frame_index = m_frameIndex++;
+    const uint64_t frame_index = ++m_frameIndex;
     // Single-slot mailbox: always copy into slot 0. The dispatch thread
     // blocks on slot 0 being Idle (worker drained) before starting the next copy.
     constexpr uint32_t slot = 0;

@@ -70,6 +70,32 @@ struct SliceEncodeRequest {
     std::mutex* d3d_submit_mutex = nullptr;
 };
 
+// Some encoders return an earlier submission. Resolve their echoed codec token
+// instead of labelling the bitstream with the request that drained it.
+struct SliceEncodeStamp {
+    uint64_t frame_index = 0;
+    uint64_t target_timestamp_ns = 0;
+    uint64_t submit_time_us = 0;
+    bool insert_idr = false;
+};
+
+class SliceEncodeStamps {
+public:
+    void Store(const SliceEncodeRequest& req) {
+        m_slots[req.frame_index % m_slots.size()] = {
+            req.frame_index, req.target_timestamp_ns, req.submit_time_us, req.insert_idr
+        };
+    }
+
+    const SliceEncodeStamp* Find(uint64_t frame_index) const {
+        const auto& stamp = m_slots[frame_index % m_slots.size()];
+        return frame_index != 0 && stamp.frame_index == frame_index ? &stamp : nullptr;
+    }
+
+private:
+    std::array<SliceEncodeStamp, 64> m_slots {};
+};
+
 /// Per-slice IDR scheduler with independent cooldown timers and `slice_mask` partial recovery.
 class SliceIdrState {
 public:

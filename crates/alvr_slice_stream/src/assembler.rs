@@ -8,7 +8,7 @@
 use crate::{layout::MAX_SLICES, protocol::SliceAssemblyPolicy};
 use std::{collections::BTreeMap, fmt};
 
-/// Default sliding-window depth (distinct `timestamp_ns` slots retained concurrently).
+/// Default sliding-window depth (distinct `frame_index` slots retained concurrently).
 pub const DEFAULT_WINDOW_SLOTS: usize = 3;
 
 /// Default `AImageReader` capacity per slice (`window_slots + active_frame + 2 producer headroom + 2 margin`).
@@ -109,9 +109,13 @@ impl fmt::Display for AssemblerError {
 
 impl std::error::Error for AssemblerError {}
 
-/// A frame assembled across `slice_count` concurrent hardware decoders, aligned by `timestamp_ns`.
+/// A frame assembled across `slice_count` concurrent hardware decoders, aligned by `frame_index`.
+///
+/// `timestamp_ns` is the original target timestamp carried by every slice of the frame and is
+/// never used for ordering.
 #[derive(Debug)]
 pub struct AssembledFrame<T> {
+    pub frame_index: u64,
     pub timestamp_ns: u64,
     pub slices: Vec<Option<T>>,
     pub present_mask: u32,
@@ -140,30 +144,44 @@ impl<T> AssembledFrame<T> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AssemblerEvent {
     Inserted {
+        frame_index: u64,
         timestamp_ns: u64,
         slice_id: u8,
         present_mask: u32,
     },
     FrameCompleted {
+        frame_index: u64,
         timestamp_ns: u64,
         pruned_older_slots: usize,
     },
     DroppedStale {
+        frame_index: u64,
         timestamp_ns: u64,
+        slice_id: u8,
+    },
+    /// A slice carried a different original timestamp than earlier slices of the same frame.
+    /// Its payload was dropped without replacing anything already held for that slot.
+    DroppedTimestampMismatch {
+        frame_index: u64,
+        expected_timestamp_ns: u64,
+        received_timestamp_ns: u64,
         slice_id: u8,
     },
     DroppedOutOfRange {
         slice_id: u8,
     },
     ReplacedDuplicate {
+        frame_index: u64,
         timestamp_ns: u64,
         slice_id: u8,
     },
     EvictedWindowOverflow {
+        evicted_frame_index: u64,
         evicted_timestamp_ns: u64,
         was_complete: bool,
     },
     EvictedTimeout {
+        evicted_frame_index: u64,
         evicted_timestamp_ns: u64,
         missing_mask: u32,
     },
@@ -172,7 +190,7 @@ pub enum AssemblerEvent {
 /// Result returned by `SliceFrameAssembler::push_slice`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PushOutcome {
-    pub completed_timestamp_ns: Option<u64>,
+    pub completed_frame_index: Option<u64>,
     pub events: Vec<AssemblerEvent>,
 }
 
@@ -191,6 +209,7 @@ pub struct AssemblerStats {
 
 #[derive(Debug)]
 struct PendingFrameSlot<T> {
+    timestamp_ns: u64,
     slices: Vec<Option<T>>,
     present_mask: u32,
     first_arrival_ns: u64,
@@ -199,10 +218,11 @@ struct PendingFrameSlot<T> {
 }
 
 impl<T> PendingFrameSlot<T> {
-    fn new(slice_count: usize, now_ns: u64) -> Self {
+    fn new(slice_count: usize, timestamp_ns: u64, now_ns: u64) -> Self {
         let mut slices = Vec::with_capacity(slice_count);
         slices.resize_with(slice_count, || None);
         Self {
+            timestamp_ns,
             slices,
             present_mask: 0,
             first_arrival_ns: now_ns,
@@ -213,12 +233,13 @@ impl<T> PendingFrameSlot<T> {
 
     fn into_assembled(
         self,
-        timestamp_ns: u64,
+        frame_index: u64,
         expected_mask: u32,
         is_carryover_partial: bool,
     ) -> AssembledFrame<T> {
         AssembledFrame {
-            timestamp_ns,
+            frame_index,
+            timestamp_ns: self.timestamp_ns,
             slices: self.slices,
             present_mask: self.present_mask,
             expected_mask,
@@ -230,13 +251,13 @@ impl<T> PendingFrameSlot<T> {
     }
 }
 
-/// Platform-agnostic `timestamp_ns`-aligned sliding-window Frame Assembler.
+/// Platform-agnostic `frame_index`-aligned sliding-window Frame Assembler.
 ///
 /// Guarantees:
 /// 1. **Anti-deadlock invariant**: For every slice `s`, the total number of live `T` handles held
 ///    across `window` and `active_frame` never exceeds `window_slots + 1 <= max_reader_images - 2`.
 /// 2. **Zero cross-frame tearing (`StrictAtomic`)**: Only complete frames where every slice shares
-///    the exact same `timestamp_ns` are returned.
+///    the exact same `frame_index` are returned; the frame keeps the original `timestamp_ns`.
 /// 3. **Immediate resource release**: Rejected, superseded, replaced, timed-out, and pruned slots
 ///    drop their `T` handles immediately so `AImage`s return to their `AImageReader`s without delay.
 pub struct SliceFrameAssembler<T> {
@@ -244,7 +265,7 @@ pub struct SliceFrameAssembler<T> {
     expected_mask: u32,
     window: BTreeMap<u64, PendingFrameSlot<T>>,
     active_frame: Option<AssembledFrame<T>>,
-    last_presented_ts: Option<u64>,
+    last_presented_frame_index: Option<u64>,
     consecutive_missed_polls: u32,
     stats: AssemblerStats,
 }
@@ -258,7 +279,7 @@ impl<T> SliceFrameAssembler<T> {
             expected_mask,
             window: BTreeMap::new(),
             active_frame: None,
-            last_presented_ts: None,
+            last_presented_frame_index: None,
             consecutive_missed_polls: 0,
             stats: AssemblerStats::default(),
         })
@@ -280,8 +301,8 @@ impl<T> SliceFrameAssembler<T> {
     }
 
     #[must_use]
-    pub const fn last_presented_timestamp_ns(&self) -> Option<u64> {
-        self.last_presented_ts
+    pub const fn last_presented_frame_index(&self) -> Option<u64> {
+        self.last_presented_frame_index
     }
 
     #[must_use]
@@ -323,12 +344,15 @@ impl<T> SliceFrameAssembler<T> {
         in_window + in_active
     }
 
-    /// Inserts a decoded slice handle into the sliding window.
+    /// Inserts a decoded slice handle for `frame_index` into the sliding window.
     ///
-    /// Stale or overflowed handles are dropped immediately before returning.
+    /// `frame_index` drives windowing, ordering, completion and stale rejection. `timestamp_ns` is
+    /// the frame's original target timestamp; every slice of one frame must carry the same value.
+    /// Stale, mismatched or overflowed handles are dropped immediately before returning.
     pub fn push_slice(
         &mut self,
         slice_id: u8,
+        frame_index: u64,
         timestamp_ns: u64,
         now_ns: u64,
         payload: T,
@@ -339,75 +363,103 @@ impl<T> SliceFrameAssembler<T> {
             drop(payload);
             events.push(AssemblerEvent::DroppedOutOfRange { slice_id });
             return PushOutcome {
-                completed_timestamp_ns: None,
+                completed_frame_index: None,
                 events,
             };
         }
 
-        // Rule T1: Reject stale slices at or behind the last presented timestamp.
-        if let Some(last_ts) = self.last_presented_ts
-            && timestamp_ns <= last_ts
+        // Rule T1: Reject stale slices at or behind the last presented frame index.
+        if let Some(last_index) = self.last_presented_frame_index
+            && frame_index <= last_index
         {
             drop(payload);
             self.stats.stale_slices_dropped += 1;
             events.push(AssemblerEvent::DroppedStale {
+                frame_index,
                 timestamp_ns,
                 slice_id,
             });
             return PushOutcome {
-                completed_timestamp_ns: None,
+                completed_frame_index: None,
                 events,
             };
         }
 
-        if self.window.get(&timestamp_ns).is_some_and(|slot| {
+        if self.window.get(&frame_index).is_some_and(|slot| {
             !slot.is_complete
                 && now_ns.saturating_sub(slot.first_arrival_ns) >= self.config.timeout_ns
         }) {
             drop(payload);
             self.stats.stale_slices_dropped += 1;
             events.push(AssemblerEvent::DroppedStale {
+                frame_index,
                 timestamp_ns,
                 slice_id,
             });
             return PushOutcome {
-                completed_timestamp_ns: None,
+                completed_frame_index: None,
+                events,
+            };
+        }
+
+        // One frame carries exactly one original target timestamp: never replace a slice whose
+        // timestamp disagrees with the slot already assembled for this frame index.
+        if let Some(slot) = self.window.get(&frame_index)
+            && slot.timestamp_ns != timestamp_ns
+        {
+            let expected_timestamp_ns = slot.timestamp_ns;
+            drop(payload);
+            events.push(AssemblerEvent::DroppedTimestampMismatch {
+                frame_index,
+                expected_timestamp_ns,
+                received_timestamp_ns: timestamp_ns,
+                slice_id,
+            });
+            return PushOutcome {
+                completed_frame_index: None,
                 events,
             };
         }
 
         // Rule T3: Enforce strict window slot bound before creating a new entry.
-        if !self.window.contains_key(&timestamp_ns) {
+        if !self.window.contains_key(&frame_index) {
             if self.window.len() >= self.config.window_slots {
-                if let Some(&oldest_ts) = self.window.keys().next()
-                    && timestamp_ns < oldest_ts
+                if let Some(&oldest_index) = self.window.keys().next()
+                    && frame_index < oldest_index
                 {
                     drop(payload);
                     self.stats.stale_slices_dropped += 1;
                     events.push(AssemblerEvent::DroppedStale {
+                        frame_index,
                         timestamp_ns,
                         slice_id,
                     });
                     return PushOutcome {
-                        completed_timestamp_ns: None,
+                        completed_frame_index: None,
                         events,
                     };
                 }
 
-                if let Some((evicted_ts, evicted_slot)) = self.window.pop_first() {
+                if let Some((evicted_frame_index, evicted_slot)) = self.window.pop_first() {
                     let was_complete = evicted_slot.is_complete;
+                    let evicted_timestamp_ns = evicted_slot.timestamp_ns;
                     drop(evicted_slot);
                     self.stats.window_overflow_evictions += 1;
                     events.push(AssemblerEvent::EvictedWindowOverflow {
-                        evicted_timestamp_ns: evicted_ts,
+                        evicted_frame_index,
+                        evicted_timestamp_ns,
                         was_complete,
                     });
                 }
             }
 
             self.window.insert(
-                timestamp_ns,
-                PendingFrameSlot::new(usize::from(self.config.slice_count), now_ns),
+                frame_index,
+                PendingFrameSlot::new(
+                    usize::from(self.config.slice_count),
+                    timestamp_ns,
+                    now_ns,
+                ),
             );
         }
 
@@ -416,12 +468,13 @@ impl<T> SliceFrameAssembler<T> {
         let expected_mask = self.expected_mask;
 
         let (present_mask, became_complete) = {
-            let slot = self.window.get_mut(&timestamp_ns).unwrap();
+            let slot = self.window.get_mut(&frame_index).unwrap();
             let prev = slot.slices[slice_idx].replace(payload);
             if prev.is_some() {
                 drop(prev);
                 self.stats.duplicate_slices_replaced += 1;
                 events.push(AssemblerEvent::ReplacedDuplicate {
+                    frame_index,
                     timestamp_ns,
                     slice_id,
                 });
@@ -437,27 +490,29 @@ impl<T> SliceFrameAssembler<T> {
         };
 
         events.push(AssemblerEvent::Inserted {
+            frame_index,
             timestamp_ns,
             slice_id,
             present_mask,
         });
 
-        let mut completed_timestamp_ns = None;
+        let mut completed_frame_index = None;
         if became_complete {
-            completed_timestamp_ns = Some(timestamp_ns);
+            completed_frame_index = Some(frame_index);
             self.stats.frames_completed += 1;
 
             // No predecessor can supersede this complete frame.
-            let pruned = self.prune_older_than(timestamp_ns);
+            let pruned = self.prune_older_than(frame_index);
             self.stats.stale_predecessors_pruned += pruned as u64;
             events.push(AssemblerEvent::FrameCompleted {
+                frame_index,
                 timestamp_ns,
                 pruned_older_slots: pruned,
             });
         }
 
         PushOutcome {
-            completed_timestamp_ns,
+            completed_frame_index,
             events,
         }
     }
@@ -468,20 +523,22 @@ impl<T> SliceFrameAssembler<T> {
         let expired_keys: Vec<u64> = self
             .window
             .iter()
-            .filter_map(|(&ts, slot)| {
+            .filter_map(|(&frame_index, slot)| {
                 (!slot.is_complete && now_ns.saturating_sub(slot.first_arrival_ns) >= timeout_ns)
-                    .then_some(ts)
+                    .then_some(frame_index)
             })
             .collect();
 
         let mut events = Vec::with_capacity(expired_keys.len());
-        for ts in expired_keys {
-            if let Some(slot) = self.window.remove(&ts) {
+        for frame_index in expired_keys {
+            if let Some(slot) = self.window.remove(&frame_index) {
                 let missing_mask = self.expected_mask & !slot.present_mask;
+                let evicted_timestamp_ns = slot.timestamp_ns;
                 drop(slot);
                 self.stats.timeout_evictions += 1;
                 events.push(AssemblerEvent::EvictedTimeout {
-                    evicted_timestamp_ns: ts,
+                    evicted_frame_index: frame_index,
+                    evicted_timestamp_ns,
                     missing_mask,
                 });
             }
@@ -495,19 +552,19 @@ impl<T> SliceFrameAssembler<T> {
     }
 
     fn take_newest_complete(&mut self) -> Option<AssembledFrame<T>> {
-        let newest_complete_ts = self
+        let newest_complete_index = self
             .window
             .iter()
             .rev()
             .find(|(_, slot)| slot.is_complete)
-            .map(|(&ts, _)| ts)?;
-        let slot = self.window.remove(&newest_complete_ts)?;
-        let pruned = self.prune_older_than(newest_complete_ts);
+            .map(|(&frame_index, _)| frame_index)?;
+        let slot = self.window.remove(&newest_complete_index)?;
+        let pruned = self.prune_older_than(newest_complete_index);
         self.stats.stale_predecessors_pruned += pruned as u64;
-        self.last_presented_ts = Some(newest_complete_ts);
+        self.last_presented_frame_index = Some(newest_complete_index);
         self.consecutive_missed_polls = 0;
         self.stats.frames_presented += 1;
-        Some(slot.into_assembled(newest_complete_ts, self.expected_mask, false))
+        Some(slot.into_assembled(newest_complete_index, self.expected_mask, false))
     }
 
     /// Takes the next frame ready for rendering (releasing any previously pinned active frame).
@@ -528,19 +585,19 @@ impl<T> SliceFrameAssembler<T> {
 
         if self.config.policy == SliceAssemblyPolicy::PartialCarryover
             && self.consecutive_missed_polls > self.config.carryover_grace_frames
-            && let Some((&newest_partial_ts, _)) = self
+            && let Some((&newest_partial_index, _)) = self
                 .window
                 .iter()
                 .rev()
                 .find(|(_, slot)| slot.present_mask != 0)
         {
-            let slot = self.window.remove(&newest_partial_ts)?;
-            let pruned = self.prune_older_than(newest_partial_ts);
+            let slot = self.window.remove(&newest_partial_index)?;
+            let pruned = self.prune_older_than(newest_partial_index);
             self.stats.stale_predecessors_pruned += pruned as u64;
-            self.last_presented_ts = Some(newest_partial_ts);
+            self.last_presented_frame_index = Some(newest_partial_index);
             self.stats.frames_presented += 1;
             self.stats.partial_carryovers += 1;
-            return Some(slot.into_assembled(newest_partial_ts, self.expected_mask, true));
+            return Some(slot.into_assembled(newest_partial_index, self.expected_mask, true));
         }
         let _ = self.prune_expired(now_ns);
 
@@ -580,16 +637,16 @@ impl<T> SliceFrameAssembler<T> {
         self.consecutive_missed_polls = 0;
     }
 
-    fn prune_older_than(&mut self, cutoff_ts: u64) -> usize {
+    fn prune_older_than(&mut self, cutoff_frame_index: u64) -> usize {
         let older_keys: Vec<u64> = self
             .window
             .keys()
             .copied()
-            .take_while(|&ts| ts < cutoff_ts)
+            .take_while(|&frame_index| frame_index < cutoff_frame_index)
             .collect();
         let count = older_keys.len();
-        for ts in older_keys {
-            let _ = self.window.remove(&ts);
+        for frame_index in older_keys {
+            let _ = self.window.remove(&frame_index);
         }
         count
     }

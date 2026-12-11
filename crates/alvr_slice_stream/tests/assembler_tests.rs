@@ -151,17 +151,18 @@ fn in_order_and_all_permutations_n2_n4_and_shuffled_n8() {
 
             for (pos, &slice_id) in order.iter().enumerate() {
                 now += 200_000;
-                let outcome = asm.push_slice(slice_id, ts, now, pool.alloc(slice_id, ts));
+                let outcome = asm.push_slice(slice_id, ts, ts, now, pool.alloc(slice_id, ts));
                 if pos + 1 < order.len() {
-                    assert_eq!(outcome.completed_timestamp_ns, None);
+                    assert_eq!(outcome.completed_frame_index, None);
                 } else {
-                    assert_eq!(outcome.completed_timestamp_ns, Some(ts));
+                    assert_eq!(outcome.completed_frame_index, Some(ts));
                     completed_count += 1;
                 }
             }
             assert_eq!(completed_count, 1);
 
             let frame = asm.try_take_ready(now + 100_000).expect("complete frame");
+            assert_eq!(frame.frame_index, ts);
             assert_eq!(frame.timestamp_ns, ts);
             assert!(frame.is_complete);
             assert!(!frame.is_carryover_partial);
@@ -190,14 +191,15 @@ fn in_order_and_all_permutations_n2_n4_and_shuffled_n8() {
     for (i, order) in orders.iter().enumerate() {
         let ts = (i as u64 + 1) * 8_333_333;
         for (k, &s) in order.iter().enumerate() {
-            let out = asm.push_slice(s, ts, ts + (k as u64) * 50_000, pool.alloc(s, ts));
+            let out = asm.push_slice(s, ts, ts, ts + (k as u64) * 50_000, pool.alloc(s, ts));
             if k + 1 == 8 {
-                assert_eq!(out.completed_timestamp_ns, Some(ts));
+                assert_eq!(out.completed_frame_index, Some(ts));
             } else {
-                assert_eq!(out.completed_timestamp_ns, None);
+                assert_eq!(out.completed_frame_index, None);
             }
         }
         let frame = asm.try_take_ready(ts + 500_000).unwrap();
+        assert_eq!(frame.frame_index, ts);
         assert_eq!(frame.present_mask, 0xFF);
         drop(frame);
         assert_eq!(pool.total_live(), 0);
@@ -212,8 +214,8 @@ fn single_slice_drop_strict_atomic_never_mixes_frames() {
     // T1 arrives missing slice 2.
     let t1 = 10_000_000u64;
     for s in [0u8, 1, 3] {
-        let out = asm.push_slice(s, t1, t1 + 100_000, pool.alloc(s, t1));
-        assert_eq!(out.completed_timestamp_ns, None);
+        let out = asm.push_slice(s, t1, t1, t1 + 100_000, pool.alloc(s, t1));
+        assert_eq!(out.completed_frame_index, None);
     }
     assert_eq!(pool.total_live(), 3);
     assert!(asm.try_take_ready(t1 + 1_000_000).is_none());
@@ -221,10 +223,11 @@ fn single_slice_drop_strict_atomic_never_mixes_frames() {
     // T2 arrives complete: T1 must be immediately pruned and all 3 T1 buffers released.
     let t2 = 20_000_000u64;
     for s in 0..4u8 {
-        let out = asm.push_slice(s, t2, t2 + 100_000, pool.alloc(s, t2));
+        let out = asm.push_slice(s, t2, t2, t2 + 100_000, pool.alloc(s, t2));
         if s == 3 {
-            assert_eq!(out.completed_timestamp_ns, Some(t2));
+            assert_eq!(out.completed_frame_index, Some(t2));
             assert!(out.events.contains(&AssemblerEvent::FrameCompleted {
+                frame_index: t2,
                 timestamp_ns: t2,
                 pruned_older_slots: 1,
             }));
@@ -233,6 +236,7 @@ fn single_slice_drop_strict_atomic_never_mixes_frames() {
     assert_eq!(pool.total_live(), 4);
 
     let frame = asm.try_take_ready(t2 + 200_000).unwrap();
+    assert_eq!(frame.frame_index, t2);
     assert_eq!(frame.timestamp_ns, t2);
     for s in 0..4u8 {
         assert_eq!(frame.slice(s).unwrap().timestamp_ns, t2);
@@ -254,7 +258,7 @@ fn single_slice_drop_partial_carryover_after_grace_polls() {
     // T0 completes cleanly.
     let t0 = 10_000_000u64;
     for s in 0..4u8 {
-        asm.push_slice(s, t0, t0, pool.alloc(s, t0));
+        asm.push_slice(s, t0, t0, t0, pool.alloc(s, t0));
     }
     let f0 = asm.try_take_ready(t0 + 100_000).unwrap();
     assert!(f0.is_complete);
@@ -263,7 +267,7 @@ fn single_slice_drop_partial_carryover_after_grace_polls() {
     // T1 arrives missing slice 2.
     let t1 = 20_000_000u64;
     for s in [0u8, 1, 3] {
-        asm.push_slice(s, t1, t1, pool.alloc(s, t1));
+        asm.push_slice(s, t1, t1, t1, pool.alloc(s, t1));
     }
 
     // First 2 missed polls stay within grace window.
@@ -274,6 +278,7 @@ fn single_slice_drop_partial_carryover_after_grace_polls() {
     let f1 = asm
         .try_take_ready(t1 + 3_000_000)
         .expect("partial carryover frame");
+    assert_eq!(f1.frame_index, t1);
     assert_eq!(f1.timestamp_ns, t1);
     assert!(!f1.is_complete);
     assert!(f1.is_carryover_partial);
@@ -297,7 +302,7 @@ fn burst_loss_and_clean_recovery() {
         let missing = (i % 4) as u8;
         for s in 0..4u8 {
             if s != missing {
-                asm.push_slice(s, ts, ts, pool.alloc(s, ts));
+                asm.push_slice(s, ts, ts, ts, pool.alloc(s, ts));
             }
         }
         assert!(asm.try_take_ready(ts + 9_000_000).is_none());
@@ -310,9 +315,10 @@ fn burst_loss_and_clean_recovery() {
         now += 11_000_000;
         let ts = 200_000_000 + i * 11_000_000;
         for s in [2u8, 0, 3, 1] {
-            asm.push_slice(s, ts, now, pool.alloc(s, ts));
+            asm.push_slice(s, ts, ts, now, pool.alloc(s, ts));
         }
         let frame = asm.try_take_ready(now + 100_000).expect("recovered frame");
+        assert_eq!(frame.frame_index, ts);
         assert_eq!(frame.timestamp_ns, ts);
         assert!(frame.is_complete);
         drop(frame);
@@ -330,7 +336,7 @@ fn mock_clock_timeout_eviction_exact_boundary() {
 
     let ts = 1_000_000u64;
     let arrival = 5_000_000u64;
-    asm.push_slice(0, ts, arrival, pool.alloc(0, ts));
+    asm.push_slice(0, ts, ts, arrival, pool.alloc(0, ts));
     assert_eq!(pool.total_live(), 1);
 
     // 1 ns before timeout: must remain held.
@@ -343,6 +349,7 @@ fn mock_clock_timeout_eviction_exact_boundary() {
     assert_eq!(
         events_at,
         vec![AssemblerEvent::EvictedTimeout {
+            evicted_frame_index: ts,
             evicted_timestamp_ns: ts,
             missing_mask: 1 << 1,
         }]
@@ -362,8 +369,8 @@ fn imagereader_backpressure_anti_deadlock_10000_starved_arrivals() {
     let mut asm = SliceFrameAssembler::new(cfg).unwrap();
 
     // Pin an active complete frame first to test the worst case (active_frame + full window).
-    asm.push_slice(0, 1, 1, pool.alloc(0, 1));
-    asm.push_slice(1, 1, 1, pool.alloc(1, 1));
+    asm.push_slice(0, 1, 1, 1, pool.alloc(0, 1));
+    asm.push_slice(1, 1, 1, 1, pool.alloc(1, 1));
     assert!(asm.try_pin_ready(2).is_some());
     assert_eq!(pool.live_for(0), 1);
     assert_eq!(pool.live_for(1), 1);
@@ -371,7 +378,7 @@ fn imagereader_backpressure_anti_deadlock_10000_starved_arrivals() {
     // Adversarial starvation: 10,000 arrivals on slice 0 at 120Hz; slice 1 NEVER arrives.
     for i in 1..=10_000u64 {
         let ts = i * 8_333_333;
-        let _ = asm.push_slice(0, ts, ts, pool.alloc(0, ts));
+        let _ = asm.push_slice(0, ts, ts, ts, pool.alloc(0, ts));
         let held_s0 = pool.live_for(0);
         assert!(
             held_s0 <= max_held_bound,
@@ -391,37 +398,39 @@ fn duplicate_replacement_stale_rejection_out_of_range_and_u64_max_safety() {
     let mut asm = SliceFrameAssembler::new(AssemblerConfig::new(2)).unwrap();
 
     // Out-of-range slice ID dropped immediately.
-    let oor = asm.push_slice(2, 100, 100, pool.alloc(2, 100));
+    let oor = asm.push_slice(2, 100, 100, 100, pool.alloc(2, 100));
     assert!(
         oor.events
             .contains(&AssemblerEvent::DroppedOutOfRange { slice_id: 2 })
     );
     assert_eq!(pool.total_live(), 0);
 
-    // Duplicate (ts, slice_id) replaces payload and drops the old buffer immediately.
+    // Duplicate (frame_index, slice_id) replaces payload and drops the old buffer immediately.
     let ts_dup = 1_000u64;
     let first = pool.alloc(0, ts_dup);
     let first_seq = first.seq;
-    asm.push_slice(0, ts_dup, 1_000, first);
+    asm.push_slice(0, ts_dup, ts_dup, 1_000, first);
     let second = pool.alloc(0, ts_dup);
     let second_seq = second.seq;
-    let dup_out = asm.push_slice(0, ts_dup, 1_100, second);
+    let dup_out = asm.push_slice(0, ts_dup, ts_dup, 1_100, second);
     assert!(dup_out.events.contains(&AssemblerEvent::ReplacedDuplicate {
+        frame_index: ts_dup,
         timestamp_ns: ts_dup,
         slice_id: 0,
     }));
     assert_eq!(pool.live_for(0), 1);
 
-    asm.push_slice(1, ts_dup, 1_200, pool.alloc(1, ts_dup));
+    asm.push_slice(1, ts_dup, ts_dup, 1_200, pool.alloc(1, ts_dup));
     let frame = asm.try_take_ready(1_300).unwrap();
     assert_ne!(frame.slice(0).unwrap().seq, first_seq);
     assert_eq!(frame.slice(0).unwrap().seq, second_seq);
     drop(frame);
 
-    // Stale slice <= last_presented_ts rejected and dropped immediately.
+    // Stale frame index <= last presented rejected and dropped immediately.
     for stale_ts in [0u64, ts_dup - 1, ts_dup] {
-        let stale_out = asm.push_slice(0, stale_ts, 2_000, pool.alloc(0, stale_ts));
+        let stale_out = asm.push_slice(0, stale_ts, stale_ts, 2_000, pool.alloc(0, stale_ts));
         assert!(stale_out.events.contains(&AssemblerEvent::DroppedStale {
+            frame_index: stale_ts,
             timestamp_ns: stale_ts,
             slice_id: 0,
         }));
@@ -431,15 +440,17 @@ fn duplicate_replacement_stale_rejection_out_of_range_and_u64_max_safety() {
     // Near u64::MAX timestamp and clock arithmetic must never panic or overflow.
     let ts_near_max = u64::MAX - 10;
     let ts_max = u64::MAX;
-    asm.push_slice(0, ts_near_max, u64::MAX - 5, pool.alloc(0, ts_near_max));
-    asm.push_slice(1, ts_near_max, u64::MAX - 4, pool.alloc(1, ts_near_max));
+    asm.push_slice(0, ts_near_max, ts_near_max, u64::MAX - 5, pool.alloc(0, ts_near_max));
+    asm.push_slice(1, ts_near_max, ts_near_max, u64::MAX - 4, pool.alloc(1, ts_near_max));
     let near_frame = asm.try_take_ready(u64::MAX - 3).unwrap();
+    assert_eq!(near_frame.frame_index, ts_near_max);
     assert_eq!(near_frame.timestamp_ns, ts_near_max);
     drop(near_frame);
 
-    asm.push_slice(0, ts_max, u64::MAX, pool.alloc(0, ts_max));
-    asm.push_slice(1, ts_max, u64::MAX, pool.alloc(1, ts_max));
+    asm.push_slice(0, ts_max, ts_max, u64::MAX, pool.alloc(0, ts_max));
+    asm.push_slice(1, ts_max, ts_max, u64::MAX, pool.alloc(1, ts_max));
     let max_frame = asm.try_take_ready(u64::MAX).unwrap();
+    assert_eq!(max_frame.frame_index, ts_max);
     assert_eq!(max_frame.timestamp_ns, ts_max);
     drop(max_frame);
     assert_eq!(pool.total_live(), 0);
@@ -460,19 +471,19 @@ fn ready_frame_count_and_try_pin_latest_ready_drain_backlog_and_release_handles(
     let t1 = 10_000_000u64;
     let t2 = 20_000_000u64;
     let t3 = 30_000_000u64;
-    asm.push_slice(0, t2, t2, pool.alloc(0, t2));
+    asm.push_slice(0, t2, t2, t2, pool.alloc(0, t2));
     assert_eq!(asm.ready_frame_count(), 0);
-    asm.push_slice(1, t2, t2 + 100_000, pool.alloc(1, t2));
+    asm.push_slice(1, t2, t2, t2 + 100_000, pool.alloc(1, t2));
     assert_eq!(asm.ready_frame_count(), 1);
 
     // Older T1 finishes out of order before T2 is consumed -> 2 complete frames in window.
-    asm.push_slice(0, t1, t2 + 200_000, pool.alloc(0, t1));
+    asm.push_slice(0, t1, t1, t2 + 200_000, pool.alloc(0, t1));
     assert_eq!(asm.ready_frame_count(), 1);
-    asm.push_slice(1, t1, t2 + 300_000, pool.alloc(1, t1));
+    asm.push_slice(1, t1, t1, t2 + 300_000, pool.alloc(1, t1));
     assert_eq!(asm.ready_frame_count(), 2);
 
     // Newer incomplete T3 starts arriving; must NOT inflate ready_frame_count.
-    asm.push_slice(0, t3, t2 + 400_000, pool.alloc(0, t3));
+    asm.push_slice(0, t3, t3, t2 + 400_000, pool.alloc(0, t3));
     assert_eq!(asm.ready_frame_count(), 2);
     assert_eq!(asm.window_len(), 3);
     assert_eq!(pool.total_live(), 5);
@@ -482,6 +493,7 @@ fn ready_frame_count_and_try_pin_latest_ready_drain_backlog_and_release_handles(
     let pinned = asm
         .try_pin_latest_ready(t2 + 500_000)
         .expect("latest ready frame");
+    assert_eq!(pinned.frame_index, t2);
     assert_eq!(pinned.timestamp_ns, t2);
     assert!(pinned.is_complete);
     assert!(!pinned.is_carryover_partial);
@@ -503,9 +515,10 @@ fn ready_frame_count_and_try_pin_latest_ready_drain_backlog_and_release_handles(
     assert_eq!(pool.total_live(), 1);
 
     // Completing T3 makes it immediately selectable via try_pin_latest_ready.
-    asm.push_slice(1, t3, t2 + 700_000, pool.alloc(1, t3));
+    asm.push_slice(1, t3, t3, t2 + 700_000, pool.alloc(1, t3));
     assert_eq!(asm.ready_frame_count(), 1);
     let pinned_t3 = asm.try_pin_latest_ready(t2 + 800_000).expect("T3 complete");
+    assert_eq!(pinned_t3.frame_index, t3);
     assert_eq!(pinned_t3.timestamp_ns, t3);
     assert_eq!(pool.total_live(), 2);
 
@@ -523,12 +536,13 @@ fn partial_carryover_presents_latest_healthy_slice_at_actual_render_deadline() {
 
     for frame in 1..=5 {
         let start = frame * 11_111_111;
-        asm.push_slice(0, start, start, start);
+        asm.push_slice(0, start, start, start, start);
         let ready = asm.try_pin_ready(start + 8_888_888);
         if frame <= 2 {
             assert!(ready.is_none());
         } else {
             let ready = ready.unwrap();
+            assert_eq!(ready.frame_index, start);
             assert_eq!(ready.timestamp_ns, start);
             assert_eq!(ready.slice(0), Some(&start));
             assert_eq!(ready.missing_mask(), 0b10);
@@ -541,9 +555,133 @@ fn final_slice_after_assembly_timeout_cannot_complete_a_frame() {
     let mut cfg = AssemblerConfig::new(2);
     cfg.timeout_ns = 6_666_666;
     let mut asm = SliceFrameAssembler::new(cfg).unwrap();
-    asm.push_slice(0, 11_111_111, 0, 0);
-    let outcome = asm.push_slice(1, 11_111_111, 7_500_000, 1);
-    assert_eq!(outcome.completed_timestamp_ns, None);
+    asm.push_slice(0, 11_111_111, 11_111_111, 0, 0);
+    let outcome = asm.push_slice(1, 11_111_111, 11_111_111, 7_500_000, 1);
+    assert_eq!(outcome.completed_frame_index, None);
     assert!(asm.try_pin_ready(8_888_888).is_none());
     assert_eq!(asm.window_len(), 0);
+}
+
+#[test]
+fn repeated_pose_timestamp_does_not_reject_a_new_video_frame() {
+    let mut asm = SliceFrameAssembler::new(AssemblerConfig::new(2)).unwrap();
+    let pose_ts = 100_000;
+    for frame_index in [10, 11] {
+        asm.push_slice(0, frame_index, pose_ts, 0, (frame_index, 0));
+        asm.push_slice(1, frame_index, pose_ts, 1, (frame_index, 1));
+        let frame = asm.try_take_ready(2).expect("two slices of the new frame");
+        assert_eq!(frame.frame_index, frame_index);
+        assert_eq!(frame.timestamp_ns, pose_ts);
+        assert_eq!(frame.slice(0), Some(&(frame_index, 0)));
+        assert_eq!(frame.slice(1), Some(&(frame_index, 1)));
+    }
+
+    // Ordering follows frame_index, not the repeated pose timestamp: an older index carrying a
+    // newer timestamp is still stale once frame 11 has been presented.
+    let stale = asm.push_slice(0, 10, pose_ts + 50_000, 3, (10u64, 0));
+    assert_eq!(stale.completed_frame_index, None);
+    assert!(stale.events.contains(&AssemblerEvent::DroppedStale {
+        frame_index: 10,
+        timestamp_ns: pose_ts + 50_000,
+        slice_id: 0,
+    }));
+    assert!(asm.try_take_ready(3).is_none());
+}
+
+#[test]
+fn same_frame_index_duplicate_replaces_then_timeout_rejects_late_slice() {
+    let mut cfg = AssemblerConfig::new(2);
+    cfg.timeout_ns = 6_666_666;
+    let mut asm = SliceFrameAssembler::new(cfg).unwrap();
+    let frame_index = 42;
+    let ts = 100_000;
+
+    asm.push_slice(0, frame_index, ts, 0, (frame_index, 0));
+    let duplicate = asm.push_slice(0, frame_index, ts, 1_000_000, (frame_index, 1));
+    assert!(duplicate.events.contains(&AssemblerEvent::ReplacedDuplicate {
+        frame_index,
+        timestamp_ns: ts,
+        slice_id: 0,
+    }));
+
+    // A late slice for the same slot may not resurrect a frame older than the timeout.
+    let late = asm.push_slice(1, frame_index, ts, 7_000_000, (frame_index, 2));
+    assert_eq!(late.completed_frame_index, None);
+    assert!(late.events.contains(&AssemblerEvent::DroppedStale {
+        frame_index,
+        timestamp_ns: ts,
+        slice_id: 1,
+    }));
+
+    // Even a duplicate of an already-held slice is stale once the slot has timed out.
+    let stale_duplicate = asm.push_slice(0, frame_index, ts, 7_100_000, (frame_index, 3));
+    assert!(stale_duplicate.events.contains(&AssemblerEvent::DroppedStale {
+        frame_index,
+        timestamp_ns: ts,
+        slice_id: 0,
+    }));
+    assert!(
+        !stale_duplicate
+            .events
+            .contains(&AssemblerEvent::ReplacedDuplicate {
+                frame_index,
+                timestamp_ns: ts,
+                slice_id: 0,
+            })
+    );
+    assert_eq!(asm.window_len(), 1);
+
+    assert_eq!(
+        asm.prune_expired(6_666_666),
+        vec![AssemblerEvent::EvictedTimeout {
+            evicted_frame_index: frame_index,
+            evicted_timestamp_ns: ts,
+            missing_mask: 0b10,
+        }]
+    );
+    assert_eq!(asm.window_len(), 0);
+    assert!(asm.try_take_ready(7_000_001).is_none());
+}
+
+#[test]
+fn same_frame_index_timestamp_mismatch_never_replaces_payload() {
+    let mut asm = SliceFrameAssembler::new(AssemblerConfig::new(2)).unwrap();
+    let frame_index = 7;
+    let ts = 11_111_111;
+
+    asm.push_slice(0, frame_index, ts, 0, (frame_index, ts));
+
+    let mismatch = asm.push_slice(1, frame_index, ts + 1, 1, (frame_index, ts + 1));
+    assert_eq!(mismatch.completed_frame_index, None);
+    assert!(
+        mismatch
+            .events
+            .contains(&AssemblerEvent::DroppedTimestampMismatch {
+                frame_index,
+                expected_timestamp_ns: ts,
+                received_timestamp_ns: ts + 1,
+                slice_id: 1,
+            })
+    );
+
+    // A mismatched duplicate of an already-held slice must not replace its payload.
+    let replacement = asm.push_slice(0, frame_index, ts + 2, 2, (frame_index, ts + 2));
+    assert!(
+        replacement
+            .events
+            .contains(&AssemblerEvent::DroppedTimestampMismatch {
+                frame_index,
+                expected_timestamp_ns: ts,
+                received_timestamp_ns: ts + 2,
+                slice_id: 0,
+            })
+    );
+
+    let completed = asm.push_slice(1, frame_index, ts, 3, (frame_index, ts));
+    assert_eq!(completed.completed_frame_index, Some(frame_index));
+    let frame = asm.try_take_ready(4).unwrap();
+    assert_eq!(frame.frame_index, frame_index);
+    assert_eq!(frame.timestamp_ns, ts);
+    assert_eq!(frame.slice(0), Some(&(frame_index, ts)));
+    assert_eq!(frame.slice(1), Some(&(frame_index, ts)));
 }

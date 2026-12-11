@@ -45,6 +45,22 @@ fn active_slice_mask(slice_count: u8) -> u32 {
     (1u32 << clamped) - 1
 }
 
+/// Decodes the optional 8-byte little-endian frame index trailer appended to
+/// client telemetry packets.
+///
+/// Returns `Ok(None)` for a legacy packet with an empty payload and `Err(())`
+/// for any other length so malformed trailers are never treated as a frame.
+#[expect(clippy::result_unit_err)]
+pub fn decode_client_frame_index(payload: &[u8]) -> Result<Option<u64>, ()> {
+    match payload {
+        [] => Ok(None),
+        [b0, b1, b2, b3, b4, b5, b6, b7] => Ok(Some(u64::from_le_bytes([
+            *b0, *b1, *b2, *b3, *b4, *b5, *b6, *b7,
+        ]))),
+        _ => Err(()),
+    }
+}
+
 /// Client-side per-frame sliced latency probes transmitted back to the server
 /// on stream `VIDEO_SLICE_TELEMETRY_STREAM_ID` (`15`).
 ///
@@ -141,9 +157,11 @@ impl SliceClientFrameMetrics {
 }
 
 /// Aggregated server-side encode timings and byte counts for one frame across
-/// all slices sharing `target_timestamp_ns`.
+/// all slices. Frames are identified by `frame_index`; `target_timestamp_ns`
+/// may repeat across distinct frames.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct ServerFrameEncodeRecord {
+    pub frame_index: u64,
     pub target_timestamp_ns: u64,
     pub slice_count: u8,
     pub expected_mask: u32,
@@ -164,6 +182,7 @@ impl ServerFrameEncodeRecord {
     /// encoder pool.
     #[must_use]
     pub fn new(
+        frame_index: u64,
         target_timestamp_ns: u64,
         slice_count: u8,
         t_frame_submit_ns: u64,
@@ -172,6 +191,7 @@ impl ServerFrameEncodeRecord {
     ) -> Self {
         let clamped_count = usize::from(slice_count).clamp(1, MAX_SLICES) as u8;
         Self {
+            frame_index,
             target_timestamp_ns,
             slice_count: clamped_count,
             expected_mask: active_slice_mask(clamped_count),
@@ -264,30 +284,26 @@ impl ServerFrameEncodeAccumulator {
 
     /// Registers a frame at `t_frame_submit_ns`.
     ///
-    /// If the in-flight ring is full, the oldest incomplete record is evicted
-    /// and returned (and archived in history) so callers can flush its
-    /// accumulated bytes into `BitrateManager` without silent loss.
+    /// Idempotent per `frame_index`; repeated calls for the same frame (one per
+    /// slice NAL) keep the first submit baseline. If the in-flight ring is full,
+    /// the oldest incomplete record is evicted and returned (and archived in
+    /// history) so callers can flush its accumulated bytes into `BitrateManager`
+    /// without silent loss.
     pub fn begin_frame(
         &mut self,
+        frame_index: u64,
         target_timestamp_ns: u64,
         t_frame_submit_ns: u64,
         game_time_us: u32,
         server_compositor_us: u32,
     ) -> Option<ServerFrameEncodeRecord> {
-        if let Some(existing) = self
-            .in_flight
-            .iter_mut()
-            .find(|r| r.target_timestamp_ns == target_timestamp_ns)
-        {
-            existing.t_frame_submit_ns = t_frame_submit_ns;
-            existing.game_time_us = game_time_us;
-            existing.server_compositor_us = server_compositor_us;
+        if self.find_record_by_frame_index(frame_index).is_some() {
             return None;
         }
 
         let evicted = if self.in_flight.len() >= self.ring_capacity {
             let old = self.in_flight.pop_front();
-            if let Some(ref record) = old {
+            if let Some(record) = &old {
                 self.push_history(record.clone());
             }
             old
@@ -296,6 +312,7 @@ impl ServerFrameEncodeAccumulator {
         };
 
         self.in_flight.push_back(ServerFrameEncodeRecord::new(
+            frame_index,
             target_timestamp_ns,
             self.slice_count,
             t_frame_submit_ns,
@@ -306,13 +323,14 @@ impl ServerFrameEncodeAccumulator {
         evicted
     }
 
-    /// Records completion of one slice NAL for `target_timestamp_ns`.
+    /// Records completion of one slice NAL for `frame_index`.
     ///
-    /// Returns `Some(record)` once all `slice_count` slices for that timestamp
+    /// Returns `Some(record)` once all `slice_count` slices for that frame
     /// have completed, removing the record from `in_flight` and archiving it in
     /// `completed_history` for later joining with client metrics.
     pub fn record_slice_encoded(
         &mut self,
+        frame_index: u64,
         target_timestamp_ns: u64,
         slice_id: u8,
         done_ns: u64,
@@ -327,13 +345,16 @@ impl ServerFrameEncodeAccumulator {
         let pos = match self
             .in_flight
             .iter()
-            .position(|r| r.target_timestamp_ns == target_timestamp_ns)
+            .position(|r| r.frame_index == frame_index)
         {
             Some(idx) => idx,
             None => {
+                if self.completed_history.iter().any(|r| r.frame_index == frame_index) {
+                    return None;
+                }
                 // Allow slice reporting even if `begin_frame` was skipped; use
                 // `done_ns` as submit baseline to keep deltas non-negative.
-                let _ = self.begin_frame(target_timestamp_ns, done_ns, 0, 0);
+                let _ = self.begin_frame(frame_index, target_timestamp_ns, done_ns, 0, 0);
                 self.in_flight.len() - 1
             }
         };
@@ -341,6 +362,9 @@ impl ServerFrameEncodeAccumulator {
         let bit = 1u32 << slice_idx;
         let is_complete = {
             let record = &mut self.in_flight[pos];
+            if record.target_timestamp_ns != target_timestamp_ns {
+                return None;
+            }
             if (record.encoded_mask & bit) != 0 {
                 // Duplicate slice completion: replace byte count delta cleanly.
                 record.total_bytes = record
@@ -379,20 +403,43 @@ impl ServerFrameEncodeAccumulator {
         }
     }
 
-    /// Looks up a frame record by `target_timestamp_ns`, searching completed
+    /// Looks up a frame record by wire `frame_index`, searching completed
     /// history first (newest-to-oldest) and then in-flight slots.
     #[must_use]
-    pub fn find_record(&self, target_timestamp_ns: u64) -> Option<&ServerFrameEncodeRecord> {
+    pub fn find_record_by_frame_index(&self, frame_index: u64) -> Option<&ServerFrameEncodeRecord> {
         self.completed_history
             .iter()
             .rev()
-            .find(|r| r.target_timestamp_ns == target_timestamp_ns)
+            .find(|r| r.frame_index == frame_index)
             .or_else(|| {
                 self.in_flight
                     .iter()
                     .rev()
-                    .find(|r| r.target_timestamp_ns == target_timestamp_ns)
+                    .find(|r| r.frame_index == frame_index)
             })
+    }
+
+    /// Looks up a frame record by `target_timestamp_ns`, returning `None` when
+    /// more than one frame shares that timestamp (legacy packets carry no frame
+    /// index, so an ambiguous match must not be guessed).
+    #[must_use]
+    pub fn find_unique_record_by_timestamp(
+        &self,
+        target_timestamp_ns: u64,
+    ) -> Option<&ServerFrameEncodeRecord> {
+        let mut found = None;
+        for record in self
+            .completed_history
+            .iter()
+            .chain(self.in_flight.iter())
+            .filter(|r| r.target_timestamp_ns == target_timestamp_ns)
+        {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(record);
+        }
+        found
     }
 
     /// Number of currently incomplete in-flight frames.
@@ -525,6 +572,8 @@ impl SliceCongestionDetector {
 /// (`ws://127.0.0.1:8082/api/events`) and optional CSV export.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct SliceFrameTelemetry {
+    #[serde(default)]
+    pub frame_index: u64,
     pub target_timestamp_ns: u64,
     pub slice_count: u8,
     pub total_bytes: u32,
@@ -621,6 +670,7 @@ impl SliceFrameTelemetry {
         let pipeline_overlap_saved_us = server_enc_tail_us.saturating_sub(excess_rx_spread_us);
 
         Self {
+            frame_index: server.frame_index,
             target_timestamp_ns: server.target_timestamp_ns,
             slice_count: server.slice_count,
             total_bytes: server.total_bytes,
@@ -666,7 +716,7 @@ vsync_queue_us,effective_network_us,congestion_adjusted_network_us,\
 effective_decoder_latency_us,pipeline_overlap_saved_us,e2e_total_us,\
 urgent_bitrate_update,\
 s0_bytes,s1_bytes,s2_bytes,s3_bytes,s4_bytes,s5_bytes,s6_bytes,s7_bytes,\
-s0_enc_us,s1_enc_us,s2_enc_us,s3_enc_us,s4_enc_us,s5_enc_us,s6_enc_us,s7_enc_us"
+s0_enc_us,s1_enc_us,s2_enc_us,s3_enc_us,s4_enc_us,s5_enc_us,s6_enc_us,s7_enc_us,frame_index"
     }
 
     /// Formats this telemetry sample as a single CSV line (without trailing newline).
@@ -676,7 +726,7 @@ s0_enc_us,s1_enc_us,s2_enc_us,s3_enc_us,s4_enc_us,s5_enc_us,s6_enc_us,s7_enc_us"
         let e = &self.slice_enc_us;
         format!(
             "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},\
-{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
             self.target_timestamp_ns,
             self.slice_count,
             self.total_bytes,
@@ -721,6 +771,7 @@ s0_enc_us,s1_enc_us,s2_enc_us,s3_enc_us,s4_enc_us,s5_enc_us,s6_enc_us,s7_enc_us"
             e[5],
             e[6],
             e[7],
+            self.frame_index,
         )
     }
 }
@@ -746,12 +797,14 @@ impl SliceTelemetryJoiner {
 
     pub fn begin_frame(
         &mut self,
+        frame_index: u64,
         target_timestamp_ns: u64,
         t_frame_submit_ns: u64,
         game_time_us: u32,
         server_compositor_us: u32,
     ) -> Option<ServerFrameEncodeRecord> {
         self.accumulator.begin_frame(
+            frame_index,
             target_timestamp_ns,
             t_frame_submit_ns,
             game_time_us,
@@ -761,25 +814,49 @@ impl SliceTelemetryJoiner {
 
     pub fn record_slice_encoded(
         &mut self,
+        frame_index: u64,
         target_timestamp_ns: u64,
         slice_id: u8,
         done_ns: u64,
         bytes: u32,
         is_idr: bool,
     ) -> Option<ServerFrameEncodeRecord> {
-        self.accumulator
-            .record_slice_encoded(target_timestamp_ns, slice_id, done_ns, bytes, is_idr)
+        self.accumulator.record_slice_encoded(
+            frame_index,
+            target_timestamp_ns,
+            slice_id,
+            done_ns,
+            bytes,
+            is_idr,
+        )
     }
 
     /// Joins an incoming client metrics packet with the matching server encode
     /// record at monotonic server timestamp `now_us` and updates congestion
     /// spike and cooldown state.
+    ///
+    /// `frame_index` comes from the packet's optional raw trailer. Legacy
+    /// packets (`None`) join by `target_timestamp_ns` only when exactly one
+    /// server frame owns that timestamp. A packet whose frame index resolves to
+    /// a record with a different target timestamp is rejected.
     pub fn join_client_metrics(
         &mut self,
         client: &SliceClientFrameMetrics,
+        frame_index: Option<u64>,
         now_us: u64,
     ) -> Option<SliceFrameTelemetry> {
-        let server = self.accumulator.find_record(client.target_timestamp_ns)?;
+        let server = match frame_index {
+            Some(frame_index) => {
+                let record = self.accumulator.find_record_by_frame_index(frame_index)?;
+                if record.target_timestamp_ns != client.target_timestamp_ns {
+                    return None;
+                }
+                record
+            }
+            None => self
+                .accumulator
+                .find_unique_record_by_timestamp(client.target_timestamp_ns)?,
+        };
         let excess_rx_spread_us = client
             .rx_spread_us
             .saturating_sub(server.server_enc_tail_us());

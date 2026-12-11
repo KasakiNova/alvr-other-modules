@@ -9,7 +9,7 @@ use alvr_slice_stream::{
     SliceFrameTelemetry, SliceIdrConfig, SliceIdrController, SliceIdrRequestReason,
     SlicePlanRequest, SlicePlanner, SliceProtocolError, SliceRect, SliceStreamConfig,
     SliceTelemetryJoiner, SliceVideoPacketHeader, TelemetryConfig, VIDEO_SLICE_STREAM_ID_BASE,
-    VIDEO_SLICE_TELEMETRY_STREAM_ID, active_mask_for_count,
+    VIDEO_SLICE_TELEMETRY_STREAM_ID, active_mask_for_count, decode_client_frame_index,
     protocol::{
         FLAG_FULL_RANGE, FLAG_HAS_FRAME_META, FLAG_HAS_TILE_OVERRIDE, FLAG_IS_IDR,
         SLICE_CONTROL_MESSAGE_LEN, SliceCapabilitiesExtEnvelope, SliceDecoderInitExt,
@@ -300,12 +300,18 @@ fn wire_protocol_bincode_json_legacy_compat_and_slce_control_roundtrip() {
 fn revision4_telemetry_accumulator_conservation_and_s4_sudden_congestion_backoff() {
     // 1. ServerFrameEncodeAccumulator aggregates bytes without overwriting & evicts oldest cleanly.
     let mut acc = ServerFrameEncodeAccumulator::with_capacities(2, 2, 8);
-    assert!(acc.begin_frame(100, 1_000_000, 4_000, 1_000).is_none());
-    assert!(acc.record_slice_encoded(100, 0, 2_500_000, 60_000, false).is_none());
+    assert!(acc.begin_frame(100, 100, 1_000_000, 4_000, 1_000).is_none());
+    assert!(
+        acc.record_slice_encoded(100, 100, 0, 2_500_000, 60_000, false)
+            .is_none()
+    );
     // Duplicate slice 0 updates bytes cleanly instead of double-counting.
-    assert!(acc.record_slice_encoded(100, 0, 2_500_000, 65_000, false).is_none());
+    assert!(
+        acc.record_slice_encoded(100, 100, 0, 2_500_000, 65_000, false)
+            .is_none()
+    );
     let done = acc
-        .record_slice_encoded(100, 1, 3_500_000, 70_000, true)
+        .record_slice_encoded(100, 100, 1, 3_500_000, 70_000, true)
         .expect("frame 100 complete");
     assert_eq!(done.total_bytes, 135_000);
     assert_eq!(done.encoded_mask, 0b11);
@@ -315,11 +321,14 @@ fn revision4_telemetry_accumulator_conservation_and_s4_sudden_congestion_backoff
     assert_eq!(done.server_enc_tail_us(), 1_000);
 
     // Fill 2-slot ring with incomplete frames and verify 3rd evicts oldest with its partial bytes.
-    assert!(acc.begin_frame(200, 10_000_000, 4_000, 1_000).is_none());
-    assert!(acc.record_slice_encoded(200, 0, 11_000_000, 50_000, false).is_none());
-    assert!(acc.begin_frame(300, 20_000_000, 4_000, 1_000).is_none());
+    assert!(acc.begin_frame(200, 200, 10_000_000, 4_000, 1_000).is_none());
+    assert!(
+        acc.record_slice_encoded(200, 200, 0, 11_000_000, 50_000, false)
+            .is_none()
+    );
+    assert!(acc.begin_frame(300, 300, 20_000_000, 4_000, 1_000).is_none());
     let evicted = acc
-        .begin_frame(400, 30_000_000, 4_000, 1_000)
+        .begin_frame(400, 400, 30_000_000, 4_000, 1_000)
         .expect("evicted frame 200");
     assert_eq!(evicted.target_timestamp_ns, 200);
     assert_eq!(evicted.total_bytes, 50_000);
@@ -329,9 +338,9 @@ fn revision4_telemetry_accumulator_conservation_and_s4_sudden_congestion_backoff
     let mut joiner = SliceTelemetryJoiner::new(2, cfg);
 
     // Clean frame (300 Mbps): server_enc_tail = 1000us, rx_spread = 1200us -> excess = 200us.
-    joiner.begin_frame(1, 0, 4_000, 1_000);
-    joiner.record_slice_encoded(1, 0, 1_500_000, 140_000, false);
-    joiner.record_slice_encoded(1, 1, 2_500_000, 138_000, false);
+    joiner.begin_frame(1, 1, 0, 4_000, 1_000);
+    joiner.record_slice_encoded(1, 1, 0, 1_500_000, 140_000, false);
+    joiner.record_slice_encoded(1, 1, 1, 2_500_000, 138_000, false);
     let clean_client = SliceClientFrameMetrics::from_timestamps(ClientFrameTimestampsNs {
         target_timestamp_ns: 1,
         slice_count: 2,
@@ -348,7 +357,9 @@ fn revision4_telemetry_accumulator_conservation_and_s4_sudden_congestion_backoff
         t_composite_present_ns: 15_200_000,   // render = 0.5 ms
         vsync_queue_ns: 2_000_000,            // vsync = 2.0 ms -> e2e = 17.2 ms
     });
-    let clean_tel = joiner.join_client_metrics(&clean_client, 1_000_000).unwrap();
+    let clean_tel = joiner
+        .join_client_metrics(&clean_client, None, 1_000_000)
+        .unwrap();
     assert_eq!(clean_tel.server_enc_tail_us, 1_000);
     assert_eq!(clean_tel.rx_spread_us, 1_200);
     assert_eq!(clean_tel.excess_rx_spread_us, 200);
@@ -368,9 +379,9 @@ fn revision4_telemetry_accumulator_conservation_and_s4_sudden_congestion_backoff
     // (no false decoder limiter trip!), and urgent_bitrate_update fires on frame 3 (~33ms < 500ms)!
     let mut trigger_frame = None;
     for f in 2..=5u64 {
-        joiner.begin_frame(f, 0, 4_000, 1_000);
-        joiner.record_slice_encoded(f, 0, 1_500_000, 140_000, false);
-        joiner.record_slice_encoded(f, 1, 2_500_000, 138_000, false);
+        joiner.begin_frame(f, f, 0, 4_000, 1_000);
+        joiner.record_slice_encoded(f, f, 0, 1_500_000, 140_000, false);
+        joiner.record_slice_encoded(f, f, 1, 2_500_000, 138_000, false);
 
         let congested = SliceClientFrameMetrics::from_timestamps(ClientFrameTimestampsNs {
             target_timestamp_ns: f,
@@ -389,7 +400,9 @@ fn revision4_telemetry_accumulator_conservation_and_s4_sudden_congestion_backoff
             vsync_queue_ns: 2_000_000, // e2e = 31.0 ms
         });
         let now_us = 1_000_000 + f * 11_111;
-        let tel = joiner.join_client_metrics(&congested, now_us).unwrap();
+        let tel = joiner
+            .join_client_metrics(&congested, None, now_us)
+            .unwrap();
         assert_eq!(tel.excess_rx_spread_us, 14_000);
         assert_eq!(tel.effective_network_us, 3_500);
         assert_eq!(tel.congestion_adjusted_network_us, 17_500);
@@ -411,14 +424,121 @@ fn revision4_telemetry_accumulator_conservation_and_s4_sudden_congestion_backoff
 }
 
 #[test]
+fn frame_index_disambiguates_duplicate_target_timestamp_and_legacy_payloads() {
+    // Two distinct frames share the original target timestamp and their slices
+    // arrive interleaved; the accumulator must keep them separate.
+    let mut joiner = SliceTelemetryJoiner::new(2, TelemetryConfig::default());
+    let target_ts = 4_200_000_000u64;
+
+    joiner.begin_frame(7, target_ts, 1_000, 4_000, 1_000);
+    joiner.begin_frame(8, target_ts, 2_000, 4_000, 1_000);
+    assert!(
+        joiner
+            .record_slice_encoded(7, target_ts, 1, 3_000, 111, false)
+            .is_none()
+    );
+    assert!(
+        joiner
+            .record_slice_encoded(8, target_ts, 0, 4_000, 222, false)
+            .is_none()
+    );
+    let frame7 = joiner
+        .record_slice_encoded(7, target_ts, 0, 5_000, 333, true)
+        .expect("frame 7 complete");
+    let frame8 = joiner
+        .record_slice_encoded(8, target_ts, 1, 6_000, 444, false)
+        .expect("frame 8 complete");
+    assert_eq!(frame7.frame_index, 7);
+    assert_eq!(frame8.frame_index, 8);
+    assert_eq!(frame7.target_timestamp_ns, target_ts);
+    assert_eq!(frame8.target_timestamp_ns, target_ts);
+    assert_eq!(frame7.total_bytes, 444);
+    assert_eq!(frame8.total_bytes, 666);
+    assert_eq!(frame7.encoded_mask, 0b11);
+    assert_eq!(frame8.encoded_mask, 0b11);
+
+    // Legacy empty payload with an ambiguous timestamp must not guess.
+    assert!(
+        joiner
+            .accumulator()
+            .find_unique_record_by_timestamp(target_ts)
+            .is_none()
+    );
+    let client = SliceClientFrameMetrics::from_timestamps(ClientFrameTimestampsNs {
+        target_timestamp_ns: target_ts,
+        slice_count: 2,
+        rx_mask: 0b11,
+        decoded_mask: 0b11,
+        ..Default::default()
+    });
+    assert!(
+        joiner
+            .join_client_metrics(&client, None, 7_000_000)
+            .is_none()
+    );
+
+    // The frame index trailer selects the exact record; byte counts never collide.
+    let joined7 = joiner
+        .join_client_metrics(&client, Some(7), 7_000_000)
+        .expect("frame 7 join");
+    let joined8 = joiner
+        .join_client_metrics(&client, Some(8), 7_000_000)
+        .expect("frame 8 join");
+    assert_eq!(joined7.frame_index, 7);
+    assert_eq!(joined8.frame_index, 8);
+    assert_eq!(joined7.total_bytes, 444);
+    assert_eq!(joined8.total_bytes, 666);
+
+    // An index/timestamp disagreement and an unknown index are both rejected.
+    let mismatched = SliceClientFrameMetrics {
+        target_timestamp_ns: target_ts + 1,
+        slice_count: 2,
+        ..Default::default()
+    };
+    assert!(
+        joiner
+            .join_client_metrics(&mismatched, Some(7), 7_000_000)
+            .is_none()
+    );
+    assert!(
+        joiner
+            .join_client_metrics(&client, Some(99), 7_000_000)
+            .is_none()
+    );
+
+    // A legacy payload still joins a timestamp owned by exactly one frame.
+    joiner.begin_frame(9, target_ts + 1, 8_000, 4_000, 1_000);
+    joiner.record_slice_encoded(9, target_ts + 1, 0, 9_000, 10, false);
+    joiner.record_slice_encoded(9, target_ts + 1, 1, 10_000, 20, false);
+    let legacy = joiner
+        .join_client_metrics(&mismatched, None, 11_000_000)
+        .expect("unique legacy timestamp join");
+    assert_eq!(legacy.frame_index, 9);
+    assert_eq!(legacy.total_bytes, 30);
+}
+
+#[test]
+fn client_frame_index_payload_decodes_only_empty_or_exactly_eight_bytes() {
+    assert_eq!(decode_client_frame_index(&[]), Ok(None));
+    assert_eq!(
+        decode_client_frame_index(&42u64.to_le_bytes()),
+        Ok(Some(42))
+    );
+    assert_eq!(decode_client_frame_index(&[0; 7]), Err(()));
+    assert_eq!(decode_client_frame_index(&[0; 9]), Err(()));
+    // A longer bincode-looking buffer is not a valid trailer.
+    assert_eq!(decode_client_frame_index(&[0xAB; 64]), Err(()));
+}
+
+#[test]
 fn urgent_bitrate_update_cooldown_suppression_retrigger_zero_and_non_monotonic() {
     assert_eq!(DEFAULT_URGENT_BITRATE_COOLDOWN_US, 250_000);
 
     // Helper to build a congested frame (server_enc_tail = 1000us, rx_spread = 15000us -> excess = 14000us).
     let feed_congested = |joiner: &mut SliceTelemetryJoiner, frame_id: u64, now_us: u64| {
-        joiner.begin_frame(frame_id, 0, 4_000, 1_000);
-        joiner.record_slice_encoded(frame_id, 0, 1_500_000, 140_000, false);
-        joiner.record_slice_encoded(frame_id, 1, 2_500_000, 138_000, false);
+        joiner.begin_frame(frame_id, frame_id, 0, 4_000, 1_000);
+        joiner.record_slice_encoded(frame_id, frame_id, 0, 1_500_000, 140_000, false);
+        joiner.record_slice_encoded(frame_id, frame_id, 1, 2_500_000, 138_000, false);
         let client = SliceClientFrameMetrics::from_timestamps(ClientFrameTimestampsNs {
             target_timestamp_ns: frame_id,
             slice_count: 2,
@@ -435,7 +555,7 @@ fn urgent_bitrate_update_cooldown_suppression_retrigger_zero_and_non_monotonic()
             t_composite_present_ns: 29_000_000,
             vsync_queue_ns: 2_000_000,
         });
-        joiner.join_client_metrics(&client, now_us).unwrap()
+        joiner.join_client_metrics(&client, None, now_us).unwrap()
     };
 
     // 1. Default 250 ms cooldown: first crossing fires, <250 ms suppresses while preserving metrics,

@@ -119,7 +119,7 @@ void SetSliceVideoConfigNals(
     uint32_t encoded_h
 );
 
-/** C++ -> Rust: asynchronously emit one completed slice bitstream without waiting for peers. */
+/** C++ -> Rust: emit one slice; frame_index starts at 1 for each stream, independently of pose time. */
 void VideoSendSlice(
     uint64_t target_timestamp_ns,
     uint64_t frame_index,
