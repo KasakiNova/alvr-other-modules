@@ -129,6 +129,15 @@ bool Win32SliceEncoderPool::TryInitializeBackendForSlices(const AlvrSliceConfigC
         return true;
     };
 
+    const auto try_nvenc = [&] {
+        return try_backend("NVENC", [&](uint32_t w, uint32_t h) {
+            return std::make_shared<VideoEncoderNVENC>(m_d3dRender, static_cast<int>(w), static_cast<int>(h));
+        });
+    };
+    if (Settings_Instance()->m_sdr10bit) {
+        return try_nvenc();
+    }
+
 #ifdef ALVR_GPL
     if (Settings_Instance()->m_forceSwEncoding) {
         if (try_backend("SW", [&](uint32_t w, uint32_t h) {
@@ -146,9 +155,7 @@ bool Win32SliceEncoderPool::TryInitializeBackendForSlices(const AlvrSliceConfigC
         return true;
     }
 
-    if (try_backend("NVENC", [&](uint32_t w, uint32_t h) {
-            return std::make_shared<VideoEncoderNVENC>(m_d3dRender, static_cast<int>(w), static_cast<int>(h));
-        })) {
+    if (try_nvenc()) {
         return true;
     }
 

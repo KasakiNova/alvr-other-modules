@@ -7,7 +7,7 @@
 
 precision highp float;
 
-#ifdef STAGING_HDR
+#if defined(STAGING_HDR) || defined(STAGING_SDR10)
 #define STAGING_PRECISION highp
 #else
 #define STAGING_PRECISION mediump
@@ -37,8 +37,14 @@ uniform STAGING_PRECISION mat3 u_color_matrix;
 // 3 = restore OES headroom), overlap on/off.
 uniform mediump ivec3 u_staging_modes;
 
+#ifdef STAGING_SDR10
+// Quest 2 OMX HEVC SDR expands full-range samples as 10-bit studio swing (64–940).
+const highp float LIMITED_MIN = 64.0 / 1023.0;
+const highp float LIMITED_MAX = 940.0 / 1023.0;
+#else
 const STAGING_PRECISION float LIMITED_MIN = 16.0 / 255.0;
 const STAGING_PRECISION float LIMITED_MAX = 235.0 / 255.0;
+#endif
 
 in highp vec2 v_local_uv;
 out STAGING_PRECISION vec4 out_color;
@@ -101,6 +107,7 @@ void main() {
     // enabled. On `GL_SRGB8_ALPHA8`, GLES 3.0 hardware blends in FBO linear space (`GL_ONE, GL_ONE`)
     // and stores `linear_to_srgb(sum(color_i * w_i))`, which `stream.wgsl` (`Rgba8UnormSrgb`)
     // hardware-decodes back to exact `sum(color_i * w_i)` before SGSR and `ENABLE_SRGB_CORRECTION`.
-    // On `GL_RGBA8` and `GL_RGBA16F`, hardware sums `color_i * w_i` directly.
+    // On `GL_RGBA8`, `GL_RGBA16F` and `GL_RGB10_A2`, hardware sums `color_i * w_i`
+    // directly. GL_ONE/GL_ONE uses neither the source nor the 2-bit destination alpha.
     out_color = vec4(color * w, w);
 }

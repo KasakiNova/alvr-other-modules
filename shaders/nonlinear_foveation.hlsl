@@ -23,6 +23,8 @@
 // in source texels per encoded pixel, is sec^2(a*x+b) = 1 + tan^2(a*x+b); it is
 // used to widen the sampling kernel toward the periphery.
 
+#include "Sdr10Transfer.hlsli"
+
 cbuffer FoveationVars {
     // First 64 bytes match FoveatedRendering.hlsli / FFR.cpp FoveationVars.
     uint2 targetResolution;      // source resolution, per eye
@@ -32,7 +34,8 @@ cbuffer FoveationVars {
     float2 centerShiftLeft;      // c, mirrored for the right eye
     float2 centerShiftRight;     // c, mirrored for the right eye
     float2 edgeRatio;
-    float2 _legacyPadding;       // keeps the original C++ padding[2] at offset 56
+    uint packSdr10;              // reused padding, offset 56
+    float _padding;
 
     float2 curvatureLeft;        // a, offset 64
     float2 curvatureRight;       // a, offset 72
@@ -131,5 +134,6 @@ float4 main(float2 uv : TEXCOORD0) : SV_Target {
     float2 sourceUV = float2(sourceX, sourceY);
     float2 footprint = float2(footprintX, footprintY);
 
-    return SampleFootprint(sourceUV, footprint, isRightEye, 1. / targetSize);
+    float4 color = SampleFootprint(sourceUV, footprint, isRightEye, 1. / targetSize);
+    return packSdr10 ? PackSdr10(color.rgb) : color;
 }
